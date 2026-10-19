@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+harness/.tiktoken_cache/
+bin/title_chunker

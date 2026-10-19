@@ -1,0 +1,46 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --color-background: #0f1419;
+  --color-foreground: #e8eef4;
+  --color-muted: #8b9aab;
+  --color-accent: #3d9cf0;
+  --color-accent-fg: #041018;
+  --color-surface: #1a222c;
+  --color-danger: #e85d5d;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  background:
+    radial-gradient(1200px 600px at 50% -10%, #1e3a5f 0%, transparent 55%),
+    var(--color-background);
+  color: var(--color-foreground);
+}
+
+@keyframes mic-pulse-ring {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(1.15);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.15);
+    opacity: 0;
+  }
+}
+
+.mic-pulse {
+  animation: mic-pulse-ring 1.2s ease-out infinite;
+}

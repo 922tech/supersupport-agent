@@ -1,0 +1,37 @@
+{
+  "source": "tavily_extract",
+  "proxy": "127.0.0.1:12334",
+  "pages": {
+    "pricing": {
+      "url": "https://clientserve.ai/pricing",
+      "chars": 5155,
+      "file": "/home/martin/projects/support_agent/data/pricing.md"
+    },
+    "features": {
+      "url": "https://clientserve.ai/features",
+      "chars": 8699,
+      "file": "/home/martin/projects/support_agent/data/features.md"
+    },
+    "integrate": {
+      "url": "https://clientserve.ai/integrate",
+      "chars": 7270,
+      "file": "/home/martin/projects/support_agent/data/integrate.md"
+    },
+    "industries_aesthetics": {
+      "url": "https://clientserve.ai/industries/aesthetics",
+      "chars": 11326,
+      "file": "/home/martin/projects/support_agent/data/industries_aesthetics.md"
+    },
+    "about": {
+      "url": "https://clientserve.ai/about",
+      "chars": 7320,
+      "file": "/home/martin/projects/support_agent/data/about.md"
+    },
+    "industries_auto": {
+      "url": "https://clientserve.ai/industries/auto",
+      "chars": 15869,
+      "file": "/home/martin/projects/support_agent/data/industries_auto.md"
+    }
+  },
+  "failed": []
+}
