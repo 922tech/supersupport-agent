@@ -65,44 +65,65 @@ export function usePushToTalk() {
   const holdingRef = useRef(false)
   const sessionRef = useRef(sessionId)
   const pendingUserIdRef = useRef<string | null>(null)
+  const historyAbortRef = useRef<AbortController | null>(null)
   sessionRef.current = sessionId
 
   const loadHistory = useCallback(async (id: string) => {
+    historyAbortRef.current?.abort()
     if (!id) {
       setMessages([])
+      setHistoryLoading(false)
       return
     }
+    const ac = new AbortController()
+    historyAbortRef.current = ac
     setHistoryLoading(true)
     setError(null)
     try {
       const res = await fetch(
         `${API_BASE}/sessions/${encodeURIComponent(id)}/history`,
+        { signal: ac.signal },
       )
       if (!res.ok) {
         throw new Error(`History ${res.status}`)
       }
       const body = (await res.json()) as {
         messages?: {
-          turnId: string
+          turnId?: string
+          turn_id?: string
           role: string
           content: string
         }[]
       }
+      if (ac.signal.aborted || sessionRef.current !== id) return
       const next: ChatMessage[] = (body.messages ?? [])
         .filter((m) => m.role === "user" || m.role === "assistant")
-        .map((m) => ({
-          id: m.turnId,
+        .map((m, i) => ({
+          id: m.turnId || m.turn_id || `${id}-${i}`,
           role: m.role as "user" | "assistant",
           content: m.content,
         }))
       setMessages(next)
     } catch (e) {
+      if (ac.signal.aborted) return
+      if (sessionRef.current !== id) return
       setMessages([])
       setError(e instanceof Error ? e.message : "Failed to load history")
     } finally {
-      setHistoryLoading(false)
+      if (!ac.signal.aborted && sessionRef.current === id) {
+        setHistoryLoading(false)
+      }
     }
   }, [])
+
+  // Load history for the active session on first paint / refresh.
+  useEffect(() => {
+    const id = loadActiveSessionId()
+    if (id) void loadHistory(id)
+    return () => {
+      historyAbortRef.current?.abort()
+    }
+  }, [loadHistory])
 
   const applySessionId = useCallback((id: string, titleHint?: string) => {
     if (!id) return
@@ -117,13 +138,24 @@ export function usePushToTalk() {
 
   const selectSession = useCallback(
     (id: string) => {
-      if (!id || id === sessionRef.current) return
+      if (!id) return
       void playbackRef.current.stop()
       setPendingTranscript("")
       setLiveStatus("")
       pendingUserIdRef.current = null
       setError(null)
-      applySessionId(id)
+      // Always (re)load history — including re-clicking the active session
+      // after a refresh when messages start empty.
+      if (id !== sessionRef.current) {
+        setMessages([])
+        applySessionId(id)
+      } else {
+        setActiveSessionId(id)
+        const ws = wsRef.current
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "session.start", sessionId: id }))
+        }
+      }
       void loadHistory(id)
     },
     [applySessionId, loadHistory],
@@ -132,10 +164,13 @@ export function usePushToTalk() {
   const newSession = useCallback(() => {
     const id = createSessionId()
     void playbackRef.current.stop()
+    historyAbortRef.current?.abort()
     setMessages([])
     setPendingTranscript("")
+    setLiveStatus("")
     pendingUserIdRef.current = null
     setError(null)
+    setHistoryLoading(false)
     applySessionId(id, "New chat")
   }, [applySessionId])
 
@@ -146,6 +181,7 @@ export function usePushToTalk() {
       if (activeId !== sessionRef.current) {
         void playbackRef.current.stop()
         setPendingTranscript("")
+        setLiveStatus("")
         pendingUserIdRef.current = null
         setSessionId(activeId)
         if (activeId) {
@@ -157,7 +193,9 @@ export function usePushToTalk() {
           }
           void loadHistory(activeId)
         } else {
+          historyAbortRef.current?.abort()
           setMessages([])
+          setHistoryLoading(false)
         }
       }
     },
@@ -257,6 +295,7 @@ export function usePushToTalk() {
         })
       }
       if (msg.type === "session" && msg.sessionId) {
+        // Only sync list/active id — do not reload history mid-turn.
         applySessionId(msg.sessionId)
       }
       if (msg.type === "audio.start") {
@@ -265,6 +304,19 @@ export function usePushToTalk() {
       }
       if (msg.type === "audio.end") {
         playbackRef.current.flush()
+      }
+      if (msg.type === "cancelled") {
+        void playbackRef.current.stop()
+        setLiveStatus("")
+        setPendingTranscript("")
+        const uid = pendingUserIdRef.current
+        pendingUserIdRef.current = null
+        if (uid) {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === uid ? { ...m, pending: false } : m)),
+          )
+        }
+        setStatus("ready")
       }
       if (msg.type === "error") {
         void playbackRef.current.stop()
@@ -329,6 +381,27 @@ export function usePushToTalk() {
     setStatus("transcribing")
   }, [])
 
+  const stop = useCallback(() => {
+    const ws = wsRef.current
+    holdingRef.current = false
+    void captureRef.current.discard()
+    void playbackRef.current.stop()
+    setPendingTranscript("")
+    setLiveStatus("")
+    setError(null)
+    const uid = pendingUserIdRef.current
+    pendingUserIdRef.current = null
+    if (uid) {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === uid ? { ...m, pending: false } : m)),
+      )
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "turn.cancel" }))
+    }
+    setStatus((s) => (s === "idle" || s === "connecting" ? s : "ready"))
+  }, [])
+
   useEffect(() => {
     return () => {
       void captureRef.current.discard()
@@ -353,6 +426,12 @@ export function usePushToTalk() {
     disconnect,
     press,
     release,
+    stop,
     connected: status !== "idle" && status !== "connecting",
+    canStop:
+      status === "listening" ||
+      status === "transcribing" ||
+      status === "thinking" ||
+      status === "speaking",
   }
 }

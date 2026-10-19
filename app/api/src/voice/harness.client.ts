@@ -21,6 +21,13 @@ export type HarnessHistoryResult = {
 
 export type HarnessStatusHandler = (text: string) => void;
 
+export class TurnCancelledError extends Error {
+  constructor(message = "Turn cancelled") {
+    super(message);
+    this.name = "TurnCancelledError";
+  }
+}
+
 @Injectable()
 export class HarnessClient {
   private readonly log = new Logger(HarnessClient.name);
@@ -41,7 +48,12 @@ export class HarnessClient {
     sessionId?: string,
     interrupted = false,
     onStatus?: HarnessStatusHandler,
+    signal?: AbortSignal,
   ): Promise<HarnessTurnResult> {
+    if (signal?.aborted) {
+      throw new TurnCancelledError();
+    }
+
     const res = await fetch(`${this.baseUrl()}/v1/turn/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -50,6 +62,7 @@ export class HarnessClient {
         session_id: sessionId || undefined,
         interrupted: !!interrupted,
       }),
+      signal,
     });
 
     if (!res.ok) {
@@ -69,36 +82,60 @@ export class HarnessClient {
     let reply = "";
     let sid = sessionId ?? "";
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        let msg: {
-          type?: string;
-          text?: string;
-          reply?: string;
-          session_id?: string;
-          message?: string;
-        };
-        try {
-          msg = JSON.parse(trimmed) as typeof msg;
-        } catch {
-          continue;
+    const onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          throw new TurnCancelledError();
         }
-        if (msg.type === "status" && msg.text) {
-          onStatus?.(msg.text);
-        } else if (msg.type === "final") {
-          reply = msg.reply ?? "";
-          sid = msg.session_id ?? sid;
-        } else if (msg.type === "error") {
-          throw new Error(msg.message ?? "Harness stream error");
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          let msg: {
+            type?: string;
+            text?: string;
+            reply?: string;
+            session_id?: string;
+            message?: string;
+          };
+          try {
+            msg = JSON.parse(trimmed) as typeof msg;
+          } catch {
+            continue;
+          }
+          if (msg.type === "status" && msg.text) {
+            onStatus?.(msg.text);
+          } else if (msg.type === "final") {
+            reply = msg.reply ?? "";
+            sid = msg.session_id ?? sid;
+          } else if (msg.type === "error") {
+            throw new Error(msg.message ?? "Harness stream error");
+          }
         }
       }
+    } catch (e) {
+      if (
+        signal?.aborted ||
+        (e instanceof Error && e.name === "AbortError")
+      ) {
+        throw new TurnCancelledError();
+      }
+      throw e;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+
+    if (signal?.aborted) {
+      throw new TurnCancelledError();
     }
 
     return { reply, sessionId: sid };

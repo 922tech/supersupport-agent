@@ -8,7 +8,7 @@ import {
 } from "@nestjs/websockets";
 import type WebSocket from "ws";
 import { OpenRouterService } from "./openrouter.service";
-import { HarnessClient } from "./harness.client";
+import { HarnessClient, TurnCancelledError } from "./harness.client";
 
 type ClientState = {
   chunks: Buffer[];
@@ -17,6 +17,8 @@ type ClientState = {
   /** True if the user started a new turn before the prior turn fully finished. */
   lastInterrupted?: boolean;
   speaking?: boolean;
+  /** AbortController for the in-flight turn (STT / harness / TTS). */
+  turnAbort?: AbortController;
 };
 
 @WebSocketGateway({ path: "/voice" })
@@ -30,11 +32,34 @@ export class VoiceGateway implements OnGatewayConnection {
   ) {}
 
   handleConnection(client: WebSocket) {
-    this.state.set(client, { chunks: [], busy: false, lastInterrupted: false, speaking: false });
+    this.state.set(client, {
+      chunks: [],
+      busy: false,
+      lastInterrupted: false,
+      speaking: false,
+    });
     this.send(client, { type: "status", value: "ready" });
     client.on("message", (data, isBinary) => {
       void this.onRawMessage(client, data, !!isBinary);
     });
+  }
+
+  private cancelTurn(st: ClientState, markInterrupted = true): boolean {
+    const hadWork =
+      st.busy || st.speaking || !!st.turnAbort || st.chunks.length > 0;
+    if (markInterrupted && (st.busy || st.speaking)) {
+      st.lastInterrupted = true;
+    }
+    st.chunks = [];
+    st.speaking = false;
+    if (st.turnAbort) {
+      try {
+        st.turnAbort.abort();
+      } catch {
+        /* ignore */
+      }
+    }
+    return hadWork;
   }
 
   private async onRawMessage(
@@ -46,6 +71,8 @@ export class VoiceGateway implements OnGatewayConnection {
     if (!st) return;
 
     if (isBinary) {
+      // Ignore late audio once a turn is running or after cancel.
+      if (st.busy) return;
       const buf = Buffer.isBuffer(data)
         ? data
         : Buffer.from(data as ArrayBuffer);
@@ -69,9 +96,17 @@ export class VoiceGateway implements OnGatewayConnection {
       return;
     }
 
+    if (msg.type === "turn.cancel" || msg.type === "agent.stop") {
+      this.cancelTurn(st, true);
+      this.send(client, { type: "cancelled" });
+      this.send(client, { type: "status", value: "ready" });
+      return;
+    }
+
     if (msg.type === "turn.start") {
+      // Starting a new capture interrupts any in-flight agent work.
       if (st.busy || st.speaking) {
-        st.lastInterrupted = true;
+        this.cancelTurn(st, true);
       }
       st.chunks = [];
       st.speaking = false;
@@ -82,6 +117,10 @@ export class VoiceGateway implements OnGatewayConnection {
     if (msg.type === "turn.end") {
       if (st.busy) return;
       st.busy = true;
+      const turnAbort = new AbortController();
+      st.turnAbort = turnAbort;
+      const signal = turnAbort.signal;
+
       try {
         const audio = Buffer.concat(st.chunks);
         st.chunks = [];
@@ -90,7 +129,13 @@ export class VoiceGateway implements OnGatewayConnection {
         }
         const format = msg.format ?? "pcm";
         this.send(client, { type: "status", value: "transcribing" });
-        const text = await this.openRouter.transcribeAudio(audio, format);
+        const text = await this.openRouter.transcribeAudio(
+          audio,
+          format,
+          signal,
+        );
+        if (signal.aborted) throw new TurnCancelledError();
+
         this.send(client, { type: "transcript", text });
         this.send(client, { type: "status", value: "thinking" });
         const wasInterrupted = !!st.lastInterrupted;
@@ -100,9 +145,14 @@ export class VoiceGateway implements OnGatewayConnection {
           st.sessionId,
           wasInterrupted,
           (statusText) => {
-            this.send(client, { type: "agent.status", text: statusText });
+            if (!signal.aborted) {
+              this.send(client, { type: "agent.status", text: statusText });
+            }
           },
+          signal,
         );
+        if (signal.aborted) throw new TurnCancelledError();
+
         st.sessionId = result.sessionId || st.sessionId;
         this.send(client, {
           type: "session",
@@ -122,6 +172,7 @@ export class VoiceGateway implements OnGatewayConnection {
           const minSend = 24000 * 2 * 0.12;
           let pending = Buffer.alloc(0);
           const flushAudio = (force = false) => {
+            if (signal.aborted) return;
             const evenLen = pending.length - (pending.length % 2);
             if (evenLen < 2) return;
             if (!force && evenLen < minSend) return;
@@ -134,11 +185,16 @@ export class VoiceGateway implements OnGatewayConnection {
             }
             pending = Buffer.from(pending.subarray(n));
           };
-          await this.openRouter.synthesizeSpeechStream(result.reply, (pcm) => {
-            if (pcm.length === 0) return;
-            pending = Buffer.concat([pending, pcm]);
-            flushAudio(false);
-          });
+          await this.openRouter.synthesizeSpeechStream(
+            result.reply,
+            (pcm) => {
+              if (signal.aborted || pcm.length === 0) return;
+              pending = Buffer.concat([pending, pcm]);
+              flushAudio(false);
+            },
+            signal,
+          );
+          if (signal.aborted) throw new TurnCancelledError();
           flushAudio(true);
           this.send(client, { type: "audio.end" });
           st.speaking = false;
@@ -147,12 +203,23 @@ export class VoiceGateway implements OnGatewayConnection {
         st.speaking = false;
         this.send(client, { type: "status", value: "ready" });
       } catch (e) {
-        const message = e instanceof Error ? e.message : "Turn failed";
-        this.log.error(message);
-        this.send(client, { type: "error", message });
-        st.speaking = false;
-        this.send(client, { type: "status", value: "error" });
+        if (e instanceof TurnCancelledError || signal.aborted) {
+          this.log.log("Turn cancelled by client");
+          st.speaking = false;
+          this.send(client, { type: "audio.end" });
+          this.send(client, { type: "cancelled" });
+          this.send(client, { type: "status", value: "ready" });
+        } else {
+          const message = e instanceof Error ? e.message : "Turn failed";
+          this.log.error(message);
+          this.send(client, { type: "error", message });
+          st.speaking = false;
+          this.send(client, { type: "status", value: "error" });
+        }
       } finally {
+        if (st.turnAbort === turnAbort) {
+          st.turnAbort = undefined;
+        }
         st.busy = false;
       }
     }

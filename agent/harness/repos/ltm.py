@@ -1,32 +1,15 @@
 from __future__ import annotations
 
-import json
 import logging
 import os
 from abc import ABC, abstractmethod
 from typing import Any
 
-import psycopg
 from mem0 import Memory
 
 from harness.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
-
-_METADATA_DDL = """
-CREATE TABLE IF NOT EXISTS memory_metadata (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL DEFAULT '',
-  session_id TEXT NOT NULL DEFAULT '',
-  memory TEXT NOT NULL DEFAULT '',
-  event TEXT NOT NULL DEFAULT 'add',
-  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-CREATE INDEX IF NOT EXISTS idx_memory_metadata_user ON memory_metadata (user_id);
-CREATE INDEX IF NOT EXISTS idx_memory_metadata_session ON memory_metadata (session_id);
-"""
 
 
 class LongTermMemoryRepository(ABC):
@@ -45,23 +28,16 @@ class LongTermMemoryRepository(ABC):
 class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
     """
     mem0 LTM:
-      - vectors  -> OpenSearch (k-NN index)
-      - metadata -> PostgreSQL (memory_metadata)
-      - LLM/embed -> OpenRouter (models from Settings / .env)
+      - vectors (+ payload metadata) -> OpenSearch
+      - mem0 history                 -> local SQLite (history_db_path)
+      - LLM/embed                   -> OpenRouter (models from Settings / .env)
+
+    Do not dual-write metadata by hand — mem0 stores it on add/search.
     """
 
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings or get_settings()
         self._memory: Memory | None = None
-        self._meta_ready = False
-
-    def _ensure_metadata(self) -> None:
-        if self._meta_ready:
-            return
-        with psycopg.connect(self._settings.postgres_dsn) as conn:
-            conn.execute(_METADATA_DDL)
-            conn.commit()
-        self._meta_ready = True
 
     def _apply_network_env(self) -> None:
         """OpenRouter needs HTTP(S)_PROXY; OpenSearch must stay on NO_PROXY."""
@@ -125,74 +101,11 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
     @property
     def memory(self) -> Memory:
         if self._memory is None:
-            self._ensure_metadata()
             self._memory = self._build_memory()
         return self._memory
 
     def ensure_ready(self) -> None:
-        self._ensure_metadata()
         _ = self.memory
-
-    def _persist_metadata(
-        self,
-        *,
-        memory_id: str,
-        user_id: str,
-        session_id: str,
-        memory_text: str,
-        event: str,
-        metadata: dict[str, Any] | None,
-    ) -> None:
-        self._ensure_metadata()
-        with psycopg.connect(self._settings.postgres_dsn) as conn:
-            conn.execute(
-                """
-                INSERT INTO memory_metadata
-                  (id, user_id, session_id, memory, event, metadata, updated_at)
-                VALUES (%s, %s, %s, %s, %s, %s::jsonb, NOW())
-                ON CONFLICT (id) DO UPDATE SET
-                  user_id = EXCLUDED.user_id,
-                  session_id = EXCLUDED.session_id,
-                  memory = EXCLUDED.memory,
-                  event = EXCLUDED.event,
-                  metadata = EXCLUDED.metadata,
-                  updated_at = NOW()
-                """,
-                (
-                    memory_id,
-                    user_id,
-                    session_id,
-                    memory_text,
-                    event,
-                    json.dumps(metadata or {}),
-                ),
-            )
-            conn.commit()
-
-    def _sync_add_results(
-        self, session_id: str, user_id: str, result: Any
-    ) -> None:
-        if not result:
-            return
-        rows = result.get("results") if isinstance(result, dict) else None
-        if not rows:
-            return
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            mid = str(row.get("id") or "")
-            if not mid:
-                continue
-            self._persist_metadata(
-                memory_id=mid,
-                user_id=user_id,
-                session_id=session_id,
-                memory_text=str(row.get("memory") or ""),
-                event=str(row.get("event") or "add"),
-                metadata=row.get("metadata")
-                if isinstance(row.get("metadata"), dict)
-                else {},
-            )
 
     def fetch(self, session_id: str, query: str) -> str:
         """Search inter-session LTM for the configured user_id (session_id unused for filter)."""
@@ -228,12 +141,11 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
             return
         user_id = self._settings.ltm_user_id
         try:
-            result = self.memory.add(
+            self.memory.add(
                 messages,
                 user_id=user_id,
                 metadata={"session_id": session_id or "", "user_id": user_id},
             )
-            self._sync_add_results(session_id or "", user_id, result)
         except Exception as exc:  # noqa: BLE001
             logger.warning("mem0 add failed: %s", exc)
 

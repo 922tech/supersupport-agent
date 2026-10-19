@@ -9,7 +9,6 @@ httpx==0.28.1
 opensearch-py==2.8.0
 tiktoken>=0.8.0
 mem0ai>=2.2.0
-psycopg[binary]>=3.2
 openai>=1.40.0
 langfuse>=3.0,<4
 langchain>=0.3,<0.4

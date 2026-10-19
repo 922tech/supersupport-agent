@@ -2,6 +2,7 @@ import { Injectable, Logger } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { proxyFetch } from "./http";
 import { pcm16ToWav } from "./pcm-wav";
+import { TurnCancelledError } from "./harness.client";
 
 export type TtsChunkHandler = (pcmChunk: Buffer) => void;
 
@@ -22,7 +23,15 @@ export class OpenRouterService {
     };
   }
 
-  async transcribeAudio(audio: Buffer, format: string): Promise<string> {
+  async transcribeAudio(
+    audio: Buffer,
+    format: string,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    if (signal?.aborted) {
+      throw new TurnCancelledError();
+    }
+
     const { apiKey, base } = this.apiBase();
     const sttModel =
       this.config.get<string>("OPENROUTER_STT_MODEL") ??
@@ -43,41 +52,54 @@ export class OpenRouterService {
       `Transcribing ${audio.length} bytes as ${sendFormat} via ${sttModel} (transcriptions)`,
     );
 
-    const res = await proxyFetch(`${base}/audio/transcriptions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": "http://localhost:5173",
-        "X-Title": "SuperSupport",
-      },
-      body: JSON.stringify({
-        model: sttModel,
-        language: "en",
-        input_audio: { data: b64, format: sendFormat },
-      }),
-    });
+    try {
+      const res = await proxyFetch(`${base}/audio/transcriptions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          "HTTP-Referer": "http://localhost:5173",
+          "X-Title": "SuperSupport",
+        },
+        body: JSON.stringify({
+          model: sttModel,
+          language: "en",
+          input_audio: { data: b64, format: sendFormat },
+        }),
+        signal,
+      });
 
-    const body = (await res.json()) as {
-      text?: string;
-      error?: { message?: string };
-    };
+      const body = (await res.json()) as {
+        text?: string;
+        error?: { message?: string };
+      };
 
-    if (!res.ok) {
-      const msg = body.error?.message ?? JSON.stringify(body);
-      this.log.error(`OpenRouter STT ${res.status}: ${msg}`);
-      throw new Error(`STT failed: ${msg}`);
-    }
+      if (!res.ok) {
+        const msg = body.error?.message ?? JSON.stringify(body);
+        this.log.error(`OpenRouter STT ${res.status}: ${msg}`);
+        throw new Error(`STT failed: ${msg}`);
+      }
 
-    const text = (body.text ?? "").trim();
-    if (!text || this.isBadTranscript(text)) {
-      this.log.warn(`STT empty/bad transcript: ${JSON.stringify(text)}`);
-      throw new Error(
-        "Could not understand audio — hold the mic and speak clearly, then release",
+      const text = (body.text ?? "").trim();
+      if (!text || this.isBadTranscript(text)) {
+        this.log.warn(`STT empty/bad transcript: ${JSON.stringify(text)}`);
+        throw new Error(
+          "Could not understand audio — hold the mic and speak clearly, then release",
+        );
+      }
+      this.log.log(
+        `STT transcript (${text.length} chars): ${text.slice(0, 120)}`,
       );
+      return text;
+    } catch (e) {
+      if (
+        signal?.aborted ||
+        (e instanceof Error && e.name === "AbortError")
+      ) {
+        throw new TurnCancelledError();
+      }
+      throw e;
     }
-    this.log.log(`STT transcript (${text.length} chars): ${text.slice(0, 120)}`);
-    return text;
   }
 
   /** gpt-audio chat STT used to return meta refusals; keep the guard for Whisper too. */
@@ -108,9 +130,13 @@ export class OpenRouterService {
   async synthesizeSpeechStream(
     text: string,
     onPcm: TtsChunkHandler,
+    signal?: AbortSignal,
   ): Promise<void> {
     const spoken = (text || "").trim();
     if (!spoken) return;
+    if (signal?.aborted) {
+      throw new TurnCancelledError();
+    }
 
     const { apiKey, base } = this.apiBase();
     const model =
@@ -118,23 +144,37 @@ export class OpenRouterService {
       "google/gemini-3.8-flash-lite-tts";
     const voice = this.config.get<string>("OPENROUTER_TTS_VOICE") ?? "Kore";
 
-    this.log.log(`TTS streaming ${spoken.length} chars via ${model} voice=${voice}`);
+    this.log.log(
+      `TTS streaming ${spoken.length} chars via ${model} voice=${voice}`,
+    );
 
-    const res = await proxyFetch(`${base}/audio/speech`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": "http://localhost:5173",
-        "X-Title": "SuperSupport",
-      },
-      body: JSON.stringify({
-        model,
-        input: spoken,
-        voice,
-        response_format: "pcm",
-      }),
-    });
+    let res;
+    try {
+      res = await proxyFetch(`${base}/audio/speech`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          "HTTP-Referer": "http://localhost:5173",
+          "X-Title": "SuperSupport",
+        },
+        body: JSON.stringify({
+          model,
+          input: spoken,
+          voice,
+          response_format: "pcm",
+        }),
+        signal,
+      });
+    } catch (e) {
+      if (
+        signal?.aborted ||
+        (e instanceof Error && e.name === "AbortError")
+      ) {
+        throw new TurnCancelledError();
+      }
+      throw e;
+    }
 
     if (!res.ok) {
       const errText = await res.text();
@@ -147,12 +187,32 @@ export class OpenRouterService {
     }
 
     const reader = res.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value && value.byteLength > 0) {
-        onPcm(Buffer.from(value));
+    const onAbort = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          throw new TurnCancelledError();
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          onPcm(Buffer.from(value));
+        }
       }
+    } catch (e) {
+      if (
+        signal?.aborted ||
+        (e instanceof Error && e.name === "AbortError")
+      ) {
+        throw new TurnCancelledError();
+      }
+      throw e;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 }

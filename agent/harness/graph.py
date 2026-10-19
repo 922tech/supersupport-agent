@@ -169,6 +169,9 @@ class SupportAgentGraph:
             last_verdict = None
 
             for round_i in range(1, max_rounds + 1):
+                round_cfg = dict(lf_config or {})
+                if round_cfg:
+                    round_cfg["run_name"] = f"react-round-{round_i}"
                 out = self._app.invoke(
                     {
                         "session_id": session_id,
@@ -178,7 +181,7 @@ class SupportAgentGraph:
                         "judge_feedback": judge_feedback,
                         "previous_draft": previous_draft,
                     },
-                    config=lf_config or None,
+                    config=round_cfg or None,
                 )
                 reply = (out.get("reply") or "").strip()
                 if not reply:
@@ -197,10 +200,13 @@ class SupportAgentGraph:
                     if round_i == 1
                     else f"Reviewing retry {round_i}/{max_rounds}…"
                 )
+                judge_cfg = dict(lf_config or {})
+                if judge_cfg:
+                    judge_cfg["run_name"] = f"judge-round-{round_i}"
                 verdict = self._judge.evaluate(
                     user_text=user_text,
                     draft_reply=reply,
-                    config=lf_config or None,
+                    config=judge_cfg or None,
                 )
                 last_verdict = verdict
                 if verdict.approved:
@@ -220,12 +226,15 @@ class SupportAgentGraph:
 
                 # Last round still rejected → no-tools SuperSupport, no further judge.
                 emit_status("Final answer without tools…")
+                fb_cfg = dict(lf_config or {})
+                if fb_cfg:
+                    fb_cfg["run_name"] = "fallback-no-tools"
                 final = self._fallback_no_tools(
                     session_id=session_id,
                     user_text=user_text,
                     draft_reply=reply,
                     verdict=verdict,
-                    config=lf_config or None,
+                    config=fb_cfg or None,
                 )
                 set_turn_output(lf_config, reply=final)
                 return final
@@ -233,12 +242,15 @@ class SupportAgentGraph:
             # No usable reply across rounds — last-resort no-tools if we have a verdict/draft.
             if last_reply and last_verdict is not None:
                 emit_status("Final answer without tools…")
+                fb_cfg = dict(lf_config or {})
+                if fb_cfg:
+                    fb_cfg["run_name"] = "fallback-no-tools"
                 final = self._fallback_no_tools(
                     session_id=session_id,
                     user_text=user_text,
                     draft_reply=last_reply,
                     verdict=last_verdict,
-                    config=lf_config or None,
+                    config=fb_cfg or None,
                 )
                 set_turn_output(lf_config, reply=final)
                 return final

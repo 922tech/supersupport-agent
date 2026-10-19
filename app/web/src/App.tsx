@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react"
-import { Loader2, Mic, Plus, Trash2 } from "lucide-react"
+import { Loader2, Mic, Plus, Square, Trash2 } from "lucide-react"
 import { Button } from "./components/ui/button"
 import { usePushToTalk, type VoiceStatus } from "./voice/usePushToTalk"
 
@@ -40,14 +40,24 @@ export default function App() {
     disconnect,
     press,
     release,
+    stop,
     connected,
+    canStop,
   } = usePushToTalk()
 
   const listRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const el = listRef.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [messages, status])
+  }, [messages, status, liveStatus])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && canStop) stop()
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [canStop, stop])
 
   const waiting =
     status === "connecting" ||
@@ -58,7 +68,7 @@ export default function App() {
   const speaking = status === "speaking"
 
   return (
-    <div className="flex min-h-full">
+    <div className="flex h-full min-h-0">
       <aside className="flex w-64 shrink-0 flex-col border-r border-white/10 bg-black/20 px-3 py-4">
         <div className="mb-4 flex items-center justify-between gap-2 px-1">
           <p className="text-xs font-medium uppercase tracking-wider text-[var(--color-muted)]">
@@ -117,20 +127,20 @@ export default function App() {
         </ul>
       </aside>
 
-      <main className="mx-auto flex min-h-full max-w-lg flex-1 flex-col px-6 py-10">
-        <header className="mb-10">
+      <main className="mx-auto flex h-full min-h-0 w-full max-w-3xl flex-1 flex-col px-6 py-6">
+        <header className="mb-4 shrink-0">
           <p className="text-sm tracking-wide text-[var(--color-muted)]">
             Voice support
           </p>
-          <h1 className="mt-1 text-4xl font-semibold tracking-tight">
+          <h1 className="mt-1 text-3xl font-semibold tracking-tight">
             SuperSupport
           </h1>
-          <p className="mt-2 text-[var(--color-muted)]">
+          <p className="mt-1 text-sm text-[var(--color-muted)]">
             Hold the button, speak, release — we transcribe and ask the agent.
           </p>
         </header>
 
-        <section className="flex flex-1 flex-col items-center justify-center gap-8">
+        <section className="mb-4 flex shrink-0 flex-col items-center gap-3 border-b border-white/10 pb-4">
           {!connected ? (
             <Button
               size="lg"
@@ -150,7 +160,7 @@ export default function App() {
             <>
               <div className="relative flex items-center justify-center">
                 {listening ? (
-                  <span className="mic-pulse absolute h-36 w-36 rounded-full bg-sky-400/25" />
+                  <span className="mic-pulse absolute h-28 w-28 rounded-full bg-sky-400/25" />
                 ) : null}
                 <Button
                   size="talk"
@@ -199,15 +209,28 @@ export default function App() {
                 )}
               </p>
 
-              <Button variant="ghost" onClick={disconnect} disabled={waiting}>
-                Disconnect
-              </Button>
+              <div className="flex items-center gap-2">
+                {canStop ? (
+                  <Button
+                    variant="secondary"
+                    onClick={stop}
+                    className="border-rose-400/30 text-rose-200 hover:bg-rose-400/10"
+                    title="Stop agent"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                    Stop
+                  </Button>
+                ) : null}
+                <Button variant="ghost" onClick={disconnect} disabled={waiting}>
+                  Disconnect
+                </Button>
+              </div>
             </>
           )}
         </section>
 
-        <section className="mt-8 flex min-h-0 flex-1 flex-col rounded-2xl border border-white/10 bg-[var(--color-surface)]/80 p-5">
-          <div className="mb-3 flex items-center justify-between gap-2">
+        <section className="flex min-h-0 flex-1 flex-col rounded-2xl border border-white/10 bg-[var(--color-surface)]/80 p-5">
+          <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
             <p className="text-xs uppercase tracking-wider text-[var(--color-muted)]">
               Chat
             </p>
@@ -220,7 +243,7 @@ export default function App() {
           </div>
           <div
             ref={listRef}
-            className="flex max-h-80 flex-1 flex-col gap-3 overflow-y-auto pr-1"
+            className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-1"
           >
             {messages.length === 0 && !historyLoading ? (
               <p className="text-sm text-[var(--color-muted)]">
@@ -267,7 +290,9 @@ export default function App() {
             ) : null}
           </div>
           {error ? (
-            <p className="mt-3 text-sm text-[var(--color-danger)]">{error}</p>
+            <p className="mt-3 shrink-0 text-sm text-[var(--color-danger)]">
+              {error}
+            </p>
           ) : null}
         </section>
       </main>

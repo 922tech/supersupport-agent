@@ -22,11 +22,6 @@ class Settings:
     opensearch_mem0_index: str
     opensearch_kb_index: str
     session_data_dir: Path
-    postgres_host: str
-    postgres_port: int
-    postgres_user: str
-    postgres_password: str
-    postgres_db: str
     # context budgets (approx tokens ~ chars/4)
     budget_system: int = 800
     budget_user_md: int = 600
@@ -44,22 +39,15 @@ class Settings:
     middle_n: int = 4
     tail_n: int = 6
 
-    @property
-    def postgres_dsn(self) -> str:
-        return (
-            f"postgresql://{self.postgres_user}:{self.postgres_password}"
-            f"@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
-        )
-
     @classmethod
     def from_env(cls) -> Settings:
         root = Path(__file__).resolve().parents[1]
         default_sessions = root / "data" / "sessions"
         return cls(
             openrouter_api_key=os.environ.get("OPENROUTER_API_KEY", ""),
-            openrouter_model=os.getenv("OPENROUTER_MODEL", "openai/gpt-5-nano"),
+            openrouter_model=os.getenv("OPENROUTER_MODEL", "openai/gpt-5"),
             openrouter_judge_model=os.getenv(
-                "OPENROUTER_JUDGE_MODEL", "z-ai/glm-5.3"
+                "OPENROUTER_JUDGE_MODEL", "qwen/qwen3.7-plus"
             ),
             openrouter_base_url=os.getenv(
                 "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
@@ -81,11 +69,6 @@ class Settings:
             session_data_dir=Path(
                 os.getenv("SESSION_DATA_DIR", str(default_sessions))
             ),
-            postgres_host=os.getenv("POSTGRES_HOST", "127.0.0.1"),
-            postgres_port=int(os.getenv("POSTGRES_PORT", "5432")),
-            postgres_user=os.getenv("POSTGRES_USER", "postgres"),
-            postgres_password=os.getenv("POSTGRES_PASSWORD", ""),
-            postgres_db=os.getenv("POSTGRES_DB", "mem0"),
             ltm_user_id=os.getenv(
                 "LTM_USER_ID", "supersupport-default-user"
             ),
