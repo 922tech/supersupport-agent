@@ -11,7 +11,12 @@ from harness.config import get_settings
 from harness.judge import AnswerJudge, JudgeVerdict
 from harness.prompts import SYSTEM_PROMPT_NO_TOOLS
 from harness.live_tts import LiveTtsBridge
-from harness.runtime import emit_status, emit_token, emit_token_clear
+from harness.runtime import (
+    current_user_id,
+    emit_status,
+    emit_token,
+    emit_token_clear,
+)
 from harness.context import ContextManager
 from harness.llm import OpenRouterChatFactory
 from harness.observability import langfuse_turn, record_turn_context, set_turn_output
@@ -26,7 +31,7 @@ from harness.repos.history import HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
 from harness.state import AgentState
-from harness.tools import ALL_TOOLS
+from harness.tools import CORE_TOOLS, get_agent_tools
 
 
 class SupportAgentGraph:
@@ -52,15 +57,25 @@ class SupportAgentGraph:
         )
         factory = llm_factory or OpenRouterChatFactory()
         self._llm_factory = factory
-        self._llm = factory.create(tools=ALL_TOOLS)
+        self._tools = list(CORE_TOOLS)
+        self._llm = factory.create(tools=self._tools)
         # self._judge = AnswerJudge(factory)  # judge disabled
-        self._tool_node = ToolNode(ALL_TOOLS)
+        self._tool_node = ToolNode(self._tools)
         self._app = self._compile()
 
     def ensure_ready(self) -> None:
         self._history.ensure_ready()
         self._checkpoint.ensure_ready()
         self._ltm.ensure_ready()
+        self._reload_tools()
+
+    def _reload_tools(self) -> None:
+        """Rebind the stable core tool list (MCP via list/call meta-tools)."""
+        tools = get_agent_tools()
+        self._tools = tools
+        self._llm = self._llm_factory.create(tools=tools)
+        self._tool_node = ToolNode(tools)
+        self._app = self._compile()
 
     def _compile(self):
         builder = StateGraph(AgentState)
@@ -230,7 +245,9 @@ class SupportAgentGraph:
             "retrieve_kb": "Checking the product knowledge base…",
             "list_pages": "Looking up available help pages…",
             "search_session": "Searching earlier turns in this chat…",
-            "memory_edit": "Saving that to memory…",
+            "list_mcp_tools": "Checking available MCP tools…",
+            "call_mcp_tool": "Calling an MCP tool…",
+                                                                        "memory_edit": "Saving that to memory…",
             "memory_read": "Reading session memory…",
         }
         for n in names:
@@ -248,7 +265,7 @@ class SupportAgentGraph:
         with langfuse_turn(
             session_id=session_id,
             user_text=user_text,
-            user_id=settings.ltm_user_id,
+            user_id=(current_user_id.get() or settings.ltm_user_id),
         ) as lf_config:
             round_cfg = dict(lf_config or {})
             if round_cfg:

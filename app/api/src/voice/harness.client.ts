@@ -64,6 +64,7 @@ export class HarnessClient {
     onAudioChunk?: HarnessAudioChunkHandler,
     onAudioEnd?: HarnessAudioEndHandler,
     onAudioAbort?: HarnessAudioAbortHandler,
+    userId?: string,
   ): Promise<HarnessTurnResult> {
     if (signal?.aborted) {
       throw new TurnCancelledError();
@@ -75,6 +76,7 @@ export class HarnessClient {
       body: JSON.stringify({
         text: transcript,
         session_id: sessionId || undefined,
+        user_id: userId || undefined,
         interrupted: !!interrupted,
       }),
       signal,

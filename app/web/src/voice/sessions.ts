@@ -8,6 +8,32 @@ export type ChatSession = {
 }
 
 const ACTIVE_KEY = "supersupport_session_id"
+const SESSION_QUERY = "session_id"
+
+/** Read active session from ?session_id= (shareable URL). */
+export function readSessionIdFromUrl(): string {
+  try {
+    const v = new URLSearchParams(window.location.search).get(SESSION_QUERY)
+    return (v || "").trim()
+  } catch {
+    return ""
+  }
+}
+
+/** Keep ?session_id= in sync with the active chat. */
+export function writeSessionIdToUrl(id: string, replace = true): void {
+  try {
+    const url = new URL(window.location.href)
+    const next = (id || "").trim()
+    if (next) url.searchParams.set(SESSION_QUERY, next)
+    else url.searchParams.delete(SESSION_QUERY)
+    const href = url.pathname + url.search + url.hash
+    if (replace) window.history.replaceState(window.history.state, "", href)
+    else window.history.pushState(window.history.state, "", href)
+  } catch {
+    /* ignore */
+  }
+}
 
 const API_BASE =
   import.meta.env.VITE_VOICE_API_URL ??
@@ -32,6 +58,8 @@ function toChatSession(row: {
 }
 
 export function loadActiveSessionId(): string {
+  const fromUrl = readSessionIdFromUrl()
+  if (fromUrl) return fromUrl
   try {
     return localStorage.getItem(ACTIVE_KEY) ?? ""
   } catch {
@@ -39,13 +67,14 @@ export function loadActiveSessionId(): string {
   }
 }
 
-export function setActiveSessionId(id: string) {
+export function setActiveSessionId(id: string, pushUrl = false) {
   try {
     if (id) localStorage.setItem(ACTIVE_KEY, id)
     else localStorage.removeItem(ACTIVE_KEY)
   } catch {
     /* ignore */
   }
+  writeSessionIdToUrl(id, !pushUrl)
 }
 
 export function createSessionId(): string {

@@ -21,3 +21,22 @@ model UserSession {
   @@index([userId, updatedAt])
   @@map("user_sessions")
 }
+
+/// Lead / intro-call booking captured by the voice agent.
+model IntroCall {
+  id           String   @id @default(cuid())
+  userId       String?
+  sessionId    String?
+  email        String
+  availability String
+  timezone     String
+  channel      String
+  notes        String?
+  status       String   @default("pending")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
+  @@map("intro_calls")
+}

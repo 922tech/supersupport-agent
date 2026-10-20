@@ -19,6 +19,7 @@ from harness.repos.history import HistoryMessage, HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
 from harness.state import AgentState
+from harness.runtime import current_user_id
 from harness.token_budget import TokenBudget
 
 
@@ -53,7 +54,7 @@ class ContextManager:
         """Assemble modular context fields for AgentState (partial update)."""
         s = self._settings
         tb = TokenBudget
-        user_id = s.ltm_user_id
+        user_id = (current_user_id.get() or s.ltm_user_id or "").strip()
 
         prev_was_compressed = False
         if self._checkpoint is not None:
@@ -76,7 +77,7 @@ class ContextManager:
         def _ltm():
             if self._ltm is None:
                 return ""
-            return self._ltm.fetch(session_id, user_text)
+            return self._ltm.fetch(session_id, user_text, user_id=user_id)
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             f_hist = pool.submit(_hist)

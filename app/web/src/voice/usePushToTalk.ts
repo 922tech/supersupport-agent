@@ -9,8 +9,10 @@ import {
   deleteRemoteSession,
   fetchSessions,
   loadActiveSessionId,
+  readSessionIdFromUrl,
   setActiveSessionId,
   updateSession,
+  writeSessionIdToUrl,
 } from "./sessions"
 
 export type VoiceStatus =
@@ -136,7 +138,7 @@ export function usePushToTalk() {
     }
   }, [])
 
-  // Sidebar list comes from Nest GET /sessions (not localStorage).
+  // Sidebar list from Nest; active id prefers ?session_id= then localStorage.
   useEffect(() => {
     if (!getAuthToken()) {
       setSessions([])
@@ -144,17 +146,49 @@ export function usePushToTalk() {
     }
     void (async () => {
       const list = await refreshSessions()
-      const active = loadActiveSessionId()
+      const fromUrl = readSessionIdFromUrl()
+      const active = fromUrl || loadActiveSessionId()
       if (active && list.some((s) => s.id === active)) {
         setSessionId(active)
+        setActiveSessionId(active)
+        void loadHistory(active)
+      } else if (active && fromUrl) {
+        // Deep link to a session not yet in the list — still open it.
+        setSessionId(active)
+        setActiveSessionId(active)
         void loadHistory(active)
       } else if (list[0]) {
         setSessionId(list[0].id)
         setActiveSessionId(list[0].id)
         void loadHistory(list[0].id)
+      } else {
+        writeSessionIdToUrl("")
       }
     })()
   }, [refreshSessions, loadHistory])
+
+  // Browser back/forward: switch chat from ?session_id=.
+  useEffect(() => {
+    const onPop = () => {
+      const id = readSessionIdFromUrl()
+      if (!id || id === sessionRef.current) return
+      void playbackRef.current.stop()
+      setPendingTranscript("")
+      setLiveStatus("")
+      pendingUserIdRef.current = null
+      setError(null)
+      setMessages([])
+      setSessionId(id)
+      setActiveSessionId(id)
+      const ws = wsRef.current
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "session.start", sessionId: id }))
+      }
+      void loadHistory(id)
+    }
+    window.addEventListener("popstate", onPop)
+    return () => window.removeEventListener("popstate", onPop)
+  }, [loadHistory])
 
   const applySessionId = useCallback((id: string) => {
     if (!id) return
@@ -176,7 +210,12 @@ export function usePushToTalk() {
       setError(null)
       if (id !== sessionRef.current) {
         setMessages([])
-        applySessionId(id)
+        setSessionId(id)
+        setActiveSessionId(id, true)
+        const ws = wsRef.current
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "session.start", sessionId: id }))
+        }
       } else {
         setActiveSessionId(id)
         const ws = wsRef.current
@@ -186,7 +225,7 @@ export function usePushToTalk() {
       }
       void loadHistory(id)
     },
-    [applySessionId, loadHistory],
+    [loadHistory],
   )
 
   const newSession = useCallback(async () => {
@@ -199,7 +238,8 @@ export function usePushToTalk() {
     pendingUserIdRef.current = null
     setError(null)
     setHistoryLoading(false)
-    applySessionId(id)
+    setSessionId(id)
+    setActiveSessionId(id, true)
     try {
       await createOrTouchSession(id, "New chat")
       await refreshSessions()

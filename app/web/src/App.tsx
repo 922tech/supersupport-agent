@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react"
 import { Loader2, Mic, Plus, Square, Trash2 } from "lucide-react"
 import { Button } from "./components/ui/button"
 import { usePushToTalk, type VoiceStatus } from "./voice/usePushToTalk"
+import { IntroCallsPanel } from "./components/IntroCallsPanel"
 
 function statusLabel(status: VoiceStatus): string {
   switch (status) {
@@ -125,6 +126,7 @@ export default function App() {
             })
           )}
         </ul>
+        <IntroCallsPanel />
       </aside>
 
       <main className="mx-auto flex h-full min-h-0 w-full max-w-3xl flex-1 flex-col px-6 py-6">

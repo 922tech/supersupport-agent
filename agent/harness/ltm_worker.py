@@ -59,7 +59,7 @@ class LtmUpdateWorker:
             try:
                 if job is None:
                     return
-                self._ltm.remember(job.session_id, list(job.messages))
+                self._ltm.remember(job.session_id, list(job.messages), user_id=job.user_id)
                 logger.info(
                     "LTM job done user=%s session=%s msgs=%d",
                     job.user_id,

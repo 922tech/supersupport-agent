@@ -1,5 +1,6 @@
 import base64
 import json
+import logging
 import queue
 import threading
 from pathlib import Path
@@ -13,6 +14,11 @@ from pydantic import BaseModel
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 os.environ.setdefault("MEM0_TELEMETRY", "false")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logging.getLogger("harness").setLevel(logging.INFO)
 
 from harness.turn import get_turn_service, handle_turn  # noqa: E402
 
@@ -22,6 +28,7 @@ app = FastAPI(title="SuperSupport Harness API")
 class TurnRequest(BaseModel):
     text: str
     session_id: str | None = None
+    user_id: str | None = None
     interrupted: bool = False
 
 
@@ -56,7 +63,10 @@ def health():
 @app.post("/v1/turn", response_model=TurnResponse)
 def turn(req: TurnRequest):
     reply, session_id = handle_turn(
-        req.text, req.session_id, interrupted=req.interrupted
+        req.text,
+        req.session_id,
+        user_id=req.user_id,
+        interrupted=req.interrupted,
     )
     return TurnResponse(reply=reply, session_id=session_id)
 
@@ -105,6 +115,7 @@ def turn_stream(req: TurnRequest):
                 reply, sid = handle_turn(
                     req.text,
                     req.session_id,
+                    user_id=req.user_id,
                     interrupted=req.interrupted,
                     on_status=on_status,
                     on_token=on_token,
@@ -146,3 +157,6 @@ def session_history(session_id: str):
             for m in msgs
         ],
     )
+if __name__ == '__main__':
+    logging.getLogger('langfuse').setLevel(logging.DEBUG)
+    logging.getLogger('mem0').setLevel(logging.DEBUG)

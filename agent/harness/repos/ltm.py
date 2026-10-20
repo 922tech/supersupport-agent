@@ -22,11 +22,19 @@ class LongTermMemoryRepository(ABC):
         """Optional warmup (indexes, schema)."""
 
     @abstractmethod
-    def fetch(self, session_id: str, query: str) -> str:
+    def fetch(
+        self, session_id: str, query: str, *, user_id: str = ""
+    ) -> str:
         """Return LTM snippets for this turn, or empty string if unavailable."""
 
     @abstractmethod
-    def remember(self, session_id: str, messages: list[dict[str, str]]) -> None:
+    def remember(
+        self,
+        session_id: str,
+        messages: list[dict[str, str]],
+        *,
+        user_id: str = "",
+    ) -> None:
         """Extract and store memories from a turn (best-effort)."""
 
 
@@ -122,15 +130,19 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
     def ensure_ready(self) -> None:
         _ = self.memory
 
-    def fetch(self, session_id: str, query: str) -> str:
-        """Search inter-session LTM for the configured user_id (session_id unused for filter)."""
+    def fetch(
+        self, session_id: str, query: str, *, user_id: str = ""
+    ) -> str:
+        """Search inter-session LTM scoped to user_id (session_id unused for filter)."""
         q = (query or "").strip()
         if not q:
             return ""
-        user_id = self._settings.ltm_user_id
+        uid = (user_id or self._settings.ltm_user_id or "").strip()
+        if not uid:
+            return ""
         try:
             raw = self.memory.search(
-                q, top_k=5, filters={"user_id": user_id}
+                q, top_k=5, filters={"user_id": uid}
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("mem0 search failed: %s", exc)
@@ -150,23 +162,32 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
                 lines.append(f"- {text}")
         return "\n".join(lines)
 
-    def remember(self, session_id: str, messages: list[dict[str, str]]) -> None:
-        """Extract memories for the hardcoded inter-session user_id."""
+    def remember(
+        self,
+        session_id: str,
+        messages: list[dict[str, str]],
+        *,
+        user_id: str = "",
+    ) -> None:
+        """Extract memories for the given user_id (falls back to LTM_USER_ID)."""
         if not messages:
             logger.info("mem0 remember skipped: empty messages session=%s", session_id)
             return
-        user_id = self._settings.ltm_user_id
+        uid = (user_id or self._settings.ltm_user_id or "").strip()
+        if not uid:
+            logger.info("mem0 remember skipped: empty user_id session=%s", session_id)
+            return
         try:
             result = self.memory.add(
                 messages,
-                user_id=user_id,
-                metadata={"session_id": session_id or "", "user_id": user_id},
+                user_id=uid,
+                metadata={"session_id": session_id or "", "user_id": uid},
             )
             rows = result.get("results") if isinstance(result, dict) else None
             n = len(rows) if isinstance(rows, list) else 0
             logger.info(
                 "mem0 remember ok user=%s session=%s in_msgs=%d extracted=%d",
-                user_id,
+                uid,
                 session_id,
                 len(messages),
                 n,

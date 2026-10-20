@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional
 from uuid import UUID
@@ -68,11 +69,206 @@ def make_langfuse_handler(
         return None
 
     class CleanLangfuseHandler(CallbackHandler):
-        """Skip LangGraph plumbing spans; keep LLM, tools, and real node names."""
+        """Skip LangGraph plumbing spans; keep LLM, tools, and real node names.
+
+        Flushes Langfuse after each LLM/tool event (background thread) so the UI
+        updates mid-turn, and logs those events to the console.
+        """
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
             self._passthrough_runs: set[UUID] = set()
+
+        def _log(self, kind: str, name: str, detail: str = "") -> None:
+            msg = f"[langfuse] {kind}: {name}"
+            if detail:
+                msg = f"{msg} | {detail}"
+            logger.info(msg)
+
+        def _flush_soon(self) -> None:
+            """Export queued spans without blocking the agent/tool thread."""
+            flush_langfuse_async()
+
+        def on_chat_model_start(
+            self,
+            serialized: Optional[dict[str, Any]],
+            messages: list,
+            *,
+            run_id: UUID,
+            parent_run_id: Optional[UUID] = None,
+            tags: Optional[list[str]] = None,
+            metadata: Optional[dict[str, Any]] = None,
+            **kwargs: Any,
+        ) -> Any:
+            name = self.get_langchain_run_name(serialized, **kwargs)
+            n_msgs = (
+                len(messages[0])
+                if messages and isinstance(messages[0], list)
+                else len(messages or [])
+            )
+            self._log("llm_start", name or "ChatModel", f"messages={n_msgs}")
+            out = super().on_chat_model_start(
+                serialized,
+                messages,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                tags=tags,
+                metadata=metadata,
+                **kwargs,
+            )
+            self._flush_soon()
+            return out
+
+        def on_chat_model_end(
+            self,
+            response: Any,
+            *,
+            run_id: UUID,
+            parent_run_id: Optional[UUID] = None,
+            **kwargs: Any,
+        ) -> Any:
+            gens = getattr(response, "generations", None) or []
+            preview = ""
+            try:
+                if gens and gens[0]:
+                    msg = getattr(gens[0][0], "message", None) or gens[0][0]
+                    content = getattr(msg, "content", "") or ""
+                    tool_calls = getattr(msg, "tool_calls", None) or []
+                    if tool_calls:
+                        names = [
+                            (
+                                tc.get("name")
+                                if isinstance(tc, dict)
+                                else getattr(tc, "name", "")
+                            )
+                            for tc in tool_calls
+                        ]
+                        preview = f"tool_calls={names}"
+                    else:
+                        preview = f"chars={len(str(content))}"
+            except Exception:  # noqa: BLE001
+                preview = ""
+            self._log("llm_end", "ChatModel", preview)
+            out = super().on_chat_model_end(
+                response,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                **kwargs,
+            )
+            self._flush_soon()
+            return out
+
+        def on_llm_start(
+            self,
+            serialized: Optional[dict[str, Any]],
+            prompts: list[str],
+            *,
+            run_id: UUID,
+            parent_run_id: Optional[UUID] = None,
+            tags: Optional[list[str]] = None,
+            metadata: Optional[dict[str, Any]] = None,
+            **kwargs: Any,
+        ) -> Any:
+            name = self.get_langchain_run_name(serialized, **kwargs)
+            self._log("llm_start", name or "LLM", f"prompts={len(prompts or [])}")
+            out = super().on_llm_start(
+                serialized,
+                prompts,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                tags=tags,
+                metadata=metadata,
+                **kwargs,
+            )
+            self._flush_soon()
+            return out
+
+        def on_llm_end(
+            self,
+            response: Any,
+            *,
+            run_id: UUID,
+            parent_run_id: Optional[UUID] = None,
+            **kwargs: Any,
+        ) -> Any:
+            self._log("llm_end", "LLM")
+            out = super().on_llm_end(
+                response,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                **kwargs,
+            )
+            self._flush_soon()
+            return out
+
+        def on_tool_start(
+            self,
+            serialized: Optional[dict[str, Any]],
+            input_str: str,
+            *,
+            run_id: UUID,
+            parent_run_id: Optional[UUID] = None,
+            tags: Optional[list[str]] = None,
+            metadata: Optional[dict[str, Any]] = None,
+            inputs: Optional[dict[str, Any]] = None,
+            **kwargs: Any,
+        ) -> Any:
+            name = self.get_langchain_run_name(serialized, **kwargs)
+            preview = (input_str or str(inputs or ""))[:180].replace("\n", " ")
+            self._log("tool_start", name or "tool", preview)
+            out = super().on_tool_start(
+                serialized,
+                input_str,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                tags=tags,
+                metadata=metadata,
+                inputs=inputs,
+                **kwargs,
+            )
+            self._flush_soon()
+            return out
+
+        def on_tool_end(
+            self,
+            output: Any,
+            *,
+            run_id: UUID,
+            parent_run_id: Optional[UUID] = None,
+            **kwargs: Any,
+        ) -> Any:
+            preview = str(output)[:180].replace("\n", " ")
+            self._log(
+                "tool_end",
+                "tool",
+                f"out_chars={len(str(output))} {preview}",
+            )
+            out = super().on_tool_end(
+                output,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                **kwargs,
+            )
+            self._flush_soon()
+            return out
+
+        def on_tool_error(
+            self,
+            error: BaseException,
+            *,
+            run_id: UUID,
+            parent_run_id: Optional[UUID] = None,
+            **kwargs: Any,
+        ) -> Any:
+            self._log("tool_error", "tool", str(error)[:200])
+            out = super().on_tool_error(
+                error,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                **kwargs,
+            )
+            self._flush_soon()
+            return out
 
         def on_chain_start(
             self,
@@ -239,9 +435,8 @@ def langfuse_turn(
                         pass
                     raise
         finally:
-            # Langfuse SDK exports on its background thread; do not block the
-            # turn path with client.flush(). Keep flush_langfuse() for shutdown.
-            pass
+            # Mid-turn events already flush async; kick one more for turn finalize.
+            flush_langfuse_async()
 
 
 def record_turn_context(ctx: dict[str, Any]) -> None:
@@ -281,6 +476,7 @@ def record_turn_context(ctx: dict[str, Any]) -> None:
                     "has_ltm": bool((ctx.get("ltm") or "").strip()),
                 }
             )
+        flush_langfuse_async()
     except Exception as exc:  # noqa: BLE001
         logger.warning("Langfuse record_turn_context failed: %s", exc)
 
@@ -297,6 +493,8 @@ def set_turn_output(config: dict[str, Any], *, reply: str) -> None:
         client.update_current_trace(output={"reply": reply})
     except Exception as exc:  # noqa: BLE001
         logger.warning("Langfuse set_turn_output failed: %s", exc)
+    else:
+        flush_langfuse_async()
 
 
 def flush_langfuse() -> None:
@@ -308,6 +506,22 @@ def flush_langfuse() -> None:
         get_client().flush()
     except Exception as exc:  # noqa: BLE001
         logger.warning("Langfuse flush failed: %s", exc)
+
+
+def flush_langfuse_async() -> None:
+    """Fire-and-forget flush so Langfuse UI updates during the turn."""
+    if not langfuse_enabled():
+        return
+
+    def _run() -> None:
+        try:
+            from langfuse import get_client
+
+            get_client().flush()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Langfuse async flush failed: %s", exc)
+
+    threading.Thread(target=_run, name="langfuse-flush", daemon=True).start()
 
 
 def langfuse_invoke_config(

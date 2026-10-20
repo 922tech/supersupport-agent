@@ -251,5 +251,91 @@ def list_pages() -> str:
     return json.dumps({"ok": True, "pages": pages}, ensure_ascii=False)
 
 
-ALL_TOOLS = [memory_edit, list_pages, retrieve_kb, search_session]
+@tool
+def list_mcp_tools(server: str) -> str:
+    """List tools available on a named MCP server (name + description + input schema).
 
+    Available server names are listed in the system prompt (e.g. intro-calls).
+    Call this before call_mcp_tool when you need the exact tool names/arguments.
+    """
+    from harness.mcp_client import list_server_names, list_tools
+
+    name = (server or "").strip()
+    if not name:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": "SERVER_REQUIRED",
+                "servers": list_server_names(),
+            }
+        )
+    try:
+        tools = list_tools(name)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps(
+            {
+                "ok": False,
+                "error": str(exc),
+                "servers": list_server_names(),
+            }
+        )
+    payload = [
+        {
+            "name": item.get("name"),
+            "description": item.get("description"),
+            "inputSchema": item.get("inputSchema"),
+        }
+        for item in tools
+    ]
+    return json.dumps(
+        {"ok": True, "server": name, "tools": payload},
+        ensure_ascii=False,
+    )
+
+
+@tool
+def call_mcp_tool(server: str, tool_name: str, arguments_json: str = "{}") -> str:
+    """Invoke a tool on a named MCP server.
+
+    Use list_mcp_tools(server) first to see tool names and argument schemas.
+    arguments_json: JSON object string of tool arguments (not a Python dict).
+    """
+    from harness.mcp_client import call_tool, list_server_names
+
+    name = (server or "").strip()
+    tool = (tool_name or "").strip()
+    if not name or not tool:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": "SERVER_AND_TOOL_REQUIRED",
+                "servers": list_server_names(),
+            }
+        )
+    raw = (arguments_json or "").strip() or "{}"
+    try:
+        args = json.loads(raw)
+        if not isinstance(args, dict):
+            raise ValueError("arguments_json must be a JSON object")
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"ok": False, "error": f"BAD_ARGUMENTS_JSON: {exc}"})
+    try:
+        return call_tool(name, tool, args)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"ok": False, "error": str(exc)})
+
+
+CORE_TOOLS = [
+    memory_edit,
+    list_pages,
+    retrieve_kb,
+    search_session,
+    list_mcp_tools,
+    call_mcp_tool,
+]
+ALL_TOOLS = CORE_TOOLS
+
+
+def get_agent_tools():
+    """Stable core tool list (MCP actions go through list/call_mcp_tool)."""
+    return list(CORE_TOOLS)

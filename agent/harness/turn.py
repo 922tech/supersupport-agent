@@ -92,6 +92,7 @@ class TurnService:
         text: str,
         session_id: str | None = None,
         *,
+        user_id: str | None = None,
         interrupted: bool = False,
         on_status=None,
         on_token=None,
@@ -106,7 +107,8 @@ class TurnService:
         if not user_text:
             return "I did not catch that. Could you say it again?", sid
 
-        user_id = (self._settings.ltm_user_id or "").strip()
+        # Prefer Nest-authenticated user; fall back to env default for local/dev.
+        user_id = (user_id or self._settings.ltm_user_id or "").strip()
         token = current_session_id.set(sid)
         user_token = current_user_id.set(user_id)
         status_token = status_emitter.set(on_status)
@@ -280,6 +282,7 @@ def handle_turn(
     text: str,
     session_id: str | None = None,
     *,
+    user_id: str | None = None,
     interrupted: bool = False,
     on_status=None,
     on_token=None,
@@ -292,6 +295,7 @@ def handle_turn(
     return get_turn_service().handle(
         text,
         session_id,
+        user_id=user_id,
         interrupted=interrupted,
         on_status=on_status,
         on_token=on_token,

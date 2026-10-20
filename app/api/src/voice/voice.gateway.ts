@@ -414,6 +414,7 @@ export class VoiceGateway implements OnGatewayConnection {
             }
             st.speaking = false;
           },
+          st.userId,
         );
         if (signal.aborted) throw new TurnCancelledError();
 
