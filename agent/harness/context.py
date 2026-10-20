@@ -1,8 +1,17 @@
 from __future__ import annotations
 
+import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 
 from harness.config import Settings, get_settings
 from harness.prompts import SYSTEM_PROMPT
@@ -14,7 +23,13 @@ from harness.token_budget import TokenBudget
 
 
 class ContextManager:
-    """Owns session context: load modules into AgentState, budget, build LLM messages."""
+    """Owns session context: load modules into AgentState, budget, build LLM messages.
+
+    Floor order (prefix-cache friendly), sent first → last:
+      F0 system prompt → F1 USER.md/AGENT.md → F3 start msgs → F4 compress note →
+      F5 middle+tail msgs (tool outputs as stubs) → F6 LTM+datetime → roof user_text
+    Tool schemas (F2) stay on the API tools= channel, not in this list.
+    """
 
     def __init__(
         self,
@@ -22,50 +37,86 @@ class ContextManager:
         memory: SessionMemoryRepository,
         ltm: LongTermMemoryRepository | None = None,
         settings: Settings | None = None,
+        checkpoint_repo: Any | None = None,
     ) -> None:
         self._history = history
         self._memory = memory
         self._ltm = ltm
         self._settings = settings or get_settings()
+        self._checkpoint = checkpoint_repo
+        # Structured groups for the last build (not put on LangGraph state).
+        self._groups: dict[
+            str, tuple[list[list[HistoryMessage]], list[list[HistoryMessage]], list[list[HistoryMessage]]]
+        ] = {}
 
     def build(self, session_id: str, user_text: str) -> dict:
         """Assemble modular context fields for AgentState (partial update)."""
         s = self._settings
         tb = TokenBudget
-        msgs = self._history.list_session(session_id)
+        user_id = s.ltm_user_id
+
+        prev_was_compressed = False
+        if self._checkpoint is not None:
+            try:
+                snap = self._checkpoint.get_latest(session_id)
+                if snap is not None:
+                    prev_was_compressed = bool(snap.get("was_compressed"))
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _hist():
+            return self._history.list_session(session_id)
+
+        def _user_md():
+            return self._memory.read(session_id, "user", user_id=user_id)
+
+        def _agent_md():
+            return self._memory.read(session_id, "agent", user_id=user_id)
+
+        def _ltm():
+            if self._ltm is None:
+                return ""
+            return self._ltm.fetch(session_id, user_text)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_hist = pool.submit(_hist)
+            f_user = pool.submit(_user_md)
+            f_agent = pool.submit(_agent_md)
+            f_ltm = pool.submit(_ltm)
+            msgs = f_hist.result()
+            user_raw = f_user.result()
+            agent_raw = f_agent.result()
+            ltm_raw = f_ltm.result()
 
         system = tb.truncate_to(SYSTEM_PROMPT, s.budget_system)
-        user_md = tb.truncate_to(
-            self._memory.read(session_id, "user"), s.budget_user_md
-        )
-        agent_md = tb.truncate_to(
-            self._memory.read(session_id, "agent"), s.budget_agent_md
-        )
-
-        ltm_raw = ""
-        if self._ltm is not None:
-            ltm_raw = self._ltm.fetch(session_id, user_text)
+        user_md = tb.truncate_to(user_raw, s.budget_user_md)
+        agent_md = tb.truncate_to(agent_raw, s.budget_agent_md)
         ltm = tb.truncate_to(ltm_raw, s.budget_ltm)
 
-        pairs = self._as_pairs(msgs)
-        start = pairs[: s.start_n]
-        rest = pairs[s.start_n :]
-        tail = rest[-s.tail_n :] if rest else []
-        middle = rest[: -s.tail_n] if len(rest) > s.tail_n else []
-        if len(middle) > s.middle_n:
-            dropped = middle[: -s.middle_n]
-            middle = middle[-s.middle_n :]
+        # Window on user-anchored groups so tool rows stay with their turn.
+        groups = self._as_turn_groups(msgs)
+        start_g = groups[: s.start_n]
+        rest_g = groups[s.start_n :]
+        tail_g = rest_g[-s.tail_n :] if rest_g else []
+        middle_g = rest_g[: -s.tail_n] if len(rest_g) > s.tail_n else []
+        if len(middle_g) > s.middle_n:
+            dropped = middle_g[: -s.middle_n]
+            middle_g = middle_g[-s.middle_n :]
             compressed = tb.truncate_to(
-                self._compress_stub(dropped), s.budget_compressed
+                self._compress_groups(dropped), s.budget_compressed
             )
         else:
             compressed = ""
 
-        start_turns = tb.truncate_to(self._fmt_pairs(start), s.budget_start_turns)
-        middle_turns = tb.truncate_to(self._fmt_pairs(middle), s.budget_middle_turns)
-        tail_turns = tb.truncate_to(self._fmt_pairs(tail), s.budget_tail_turns)
+        start_turns = tb.truncate_to(
+            self._fmt_groups(start_g), s.budget_start_turns
+        )
+        middle_turns = tb.truncate_to(
+            self._fmt_groups(middle_g), s.budget_middle_turns
+        )
+        tail_turns = tb.truncate_to(self._fmt_groups(tail_g), s.budget_tail_turns)
         datetime_line = datetime.now(timezone.utc).strftime(
-            "Current datetime (UTC): %Y-%m-%d %H:%M:%S %Z"
+            "at %Y-%m-%d %H:%M %Z"
         )
 
         def used() -> int:
@@ -86,10 +137,15 @@ class ContextManager:
 
         if used() > s.budget_total:
             middle_turns = ""
+            middle_g = []
         if used() > s.budget_total:
             compressed = ""
         if used() > s.budget_total:
             start_turns = ""
+            start_g = []
+
+        self._groups[session_id] = (start_g, middle_g, tail_g)
+        was_compressed = bool((compressed or "").strip()) or prev_was_compressed
 
         return {
             "system": system,
@@ -103,87 +159,159 @@ class ContextManager:
             "datetime_line": datetime_line,
             "session_id": session_id,
             "user_text": user_text,
+            "was_compressed": was_compressed,
         }
 
     def to_llm_messages(self, state: AgentState) -> list[BaseMessage]:
-        """Build LangChain messages from modular AgentState context + user_text."""
-        modules: list[str] = []
-        # Always surface memory slots so the model knows they exist (even if empty).
+        """F0 → F1 → F3 → F4 → F5 → F6 → roof (prefix-stable left, volatile right)."""
+        out: list[BaseMessage] = []
+        session_id = state.get("session_id") or ""
+
+        # F0 — stable system
+        out.append(SystemMessage(content=state.get("system") or SYSTEM_PROMPT))
+
+        # F1 — session memory only (no LTM / history / datetime)
         user_md = (state.get("user_md") or "").strip()
         agent_md = (state.get("agent_md") or "").strip()
-        modules.append(
+        mem_parts = [
             "[USER.md]\n"
-            + (user_md if user_md else "(empty — save durable user facts with memory_edit)")
-        )
-        modules.append(
+            + (
+                user_md
+                if user_md
+                else "(empty — save durable user facts with memory_edit target=user; persists across chats)"
+            ),
             "[AGENT.md]\n"
             + (
                 agent_md
                 if agent_md
-                else "(empty — save durable agent notes with memory_edit)"
-            )
-        )
-        if state.get("ltm"):
-            modules.append("[Long-term memory]\n" + state["ltm"])
-        if state.get("start_turns"):
-            modules.append("[Starting turns]\n" + state["start_turns"])
-        if state.get("compressed"):
-            modules.append("[Compressed middle]\n" + state["compressed"])
-        if state.get("middle_turns"):
-            modules.append("[Middle turns]\n" + state["middle_turns"])
-        if state.get("datetime_line"):
-            modules.append(state["datetime_line"])
-
-        out: list[BaseMessage] = [
-            SystemMessage(content=state.get("system") or SYSTEM_PROMPT)
+                else "(empty — save session notes with memory_edit target=agent)"
+            ),
         ]
-        if modules:
-            out.append(SystemMessage(content="\n\n".join(modules)))
+        out.append(SystemMessage(content="\n\n".join(mem_parts)))
 
-        for role, content in self._parse_role_lines(state.get("tail_turns") or ""):
-            if role == "assistant":
-                out.append(AIMessage(content=content))
-            else:
-                out.append(HumanMessage(content=content))
+        start_g, middle_g, tail_g = self._groups.get(
+            session_id, ([], [], [])
+        )
 
+        # F3 — start turns as real messages
+        out.extend(self._groups_to_messages(start_g, stub_tools=True))
+
+        # F4 — compressed middle note
+        compressed = (state.get("compressed") or "").strip()
+        if compressed:
+            out.append(
+                SystemMessage(content="[Compressed middle]\n" + compressed)
+            )
+
+        # F5 — middle + tail (tool outputs as refs only)
+        out.extend(self._groups_to_messages(middle_g, stub_tools=True))
+        out.extend(self._groups_to_messages(tail_g, stub_tools=True))
+
+        # F6 — volatile per-turn (after history so stable prefix can cache)
+        volatile: list[str] = []
+        ltm = (state.get("ltm") or "").strip()
+        if ltm:
+            volatile.append("[Long-term memory]\n" + ltm)
+        datetime_line = (state.get("datetime_line") or "").strip()
+        if datetime_line:
+            volatile.append(datetime_line)
+        if volatile:
+            out.append(SystemMessage(content="\n\n".join(volatile)))
+
+        # Roof — current user
         out.append(HumanMessage(content=state.get("user_text") or ""))
         return out
 
-    @staticmethod
-    def _parse_role_lines(block: str) -> list[tuple[str, str]]:
-        rows: list[tuple[str, str]] = []
-        for line in (block or "").splitlines():
-            if line.startswith("USER: "):
-                rows.append(("user", line[6:]))
-            elif line.startswith("ASSISTANT: "):
-                rows.append(("assistant", line[11:]))
-        return rows
+    def _groups_to_messages(
+        self, groups: list[list[HistoryMessage]], *, stub_tools: bool
+    ) -> list[BaseMessage]:
+        out: list[BaseMessage] = []
+        for group in groups or []:
+            for m in group:
+                out.append(self._history_to_message(m, stub_tools=stub_tools))
+        return out
 
     @staticmethod
-    def _as_pairs(msgs: list[HistoryMessage]) -> list[list[HistoryMessage]]:
-        pairs: list[list[HistoryMessage]] = []
-        i = 0
-        while i < len(msgs):
-            if (
-                msgs[i].role == "user"
-                and i + 1 < len(msgs)
-                and msgs[i + 1].role == "assistant"
-            ):
-                pairs.append([msgs[i], msgs[i + 1]])
-                i += 2
+    def _history_to_message(
+        m: HistoryMessage, *, stub_tools: bool
+    ) -> BaseMessage:
+        role = (m.role or "").lower()
+        if role == "user":
+            return HumanMessage(content=m.content or "")
+        if role == "tool":
+            stub = (
+                f"Tool result ref={m.turn_id} name={m.tool_name or 'tool'} "
+                "(use search_session with query ref=<id> to retrieve full output)."
+            )
+            content = stub if stub_tools else (m.content or "")
+            return ToolMessage(
+                content=content,
+                tool_call_id=m.tool_call_id or m.turn_id or "unknown",
+                name=m.tool_name or None,
+            )
+        # assistant (possibly with tool_calls)
+        tool_calls: list[dict[str, Any]] = []
+        if m.tool_calls_json:
+            try:
+                raw = json.loads(m.tool_calls_json)
+                if isinstance(raw, list):
+                    tool_calls = raw
+            except Exception:  # noqa: BLE001
+                tool_calls = []
+        if tool_calls:
+            return AIMessage(content=m.content or "", tool_calls=tool_calls)
+        return AIMessage(content=m.content or "")
+
+    @staticmethod
+    def _as_turn_groups(msgs: list[HistoryMessage]) -> list[list[HistoryMessage]]:
+        """Group chronologically: each user message starts a group until the next user."""
+        groups: list[list[HistoryMessage]] = []
+        cur: list[HistoryMessage] = []
+        for m in msgs:
+            if m.role == "user":
+                if cur:
+                    groups.append(cur)
+                cur = [m]
             else:
-                pairs.append([msgs[i]])
-                i += 1
-        return pairs
+                if not cur:
+                    cur = [m]
+                else:
+                    cur.append(m)
+        if cur:
+            groups.append(cur)
+        return groups
 
     @staticmethod
-    def _fmt_pairs(pairs: list[list[HistoryMessage]]) -> str:
+    def _fmt_groups(groups: list[list[HistoryMessage]]) -> str:
         lines: list[str] = []
-        for pair in pairs:
-            for m in pair:
-                lines.append(f"{m.role.upper()}: {m.content}")
+        for group in groups:
+            for m in group:
+                if m.role == "tool":
+                    lines.append(
+                        f"TOOL({m.tool_name or '?'} ref={m.turn_id}): {m.content}"
+                    )
+                elif m.role == "assistant" and m.tool_calls_json:
+                    lines.append(f"ASSISTANT_TOOLS: {m.tool_calls_json}")
+                    if m.content:
+                        lines.append(f"ASSISTANT: {m.content}")
+                else:
+                    lines.append(f"{m.role.upper()}: {m.content}")
         return "\n".join(lines)
 
     @staticmethod
-    def _compress_stub(pairs: list[list[HistoryMessage]]) -> str:
-        return ContextManager._fmt_pairs(pairs)[:2000]
+    def _compress_groups(groups: list[list[HistoryMessage]]) -> str:
+        # Compression text from spoken user/assistant only (not full tool bodies).
+        lines: list[str] = []
+        for group in groups:
+            for m in group:
+                if m.role in ("user", "assistant") and not m.tool_calls_json:
+                    lines.append(f"{m.role.upper()}: {m.content}")
+                elif m.role == "assistant" and m.tool_calls_json:
+                    lines.append(
+                        f"ASSISTANT: (called tools) {m.content}".strip()
+                    )
+                elif m.role == "tool":
+                    lines.append(
+                        f"TOOL({m.tool_name or '?'}): ref={m.turn_id}"
+                    )
+        return "\n".join(lines)[:2000]

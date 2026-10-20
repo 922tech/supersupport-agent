@@ -1,8 +1,7 @@
 """Langfuse tracing helpers for the harness (keys from env).
 
-One user turn -> one Langfuse trace. LangChain/LangGraph roots nest under that
-trace via an explicit trace_context (CallbackHandler does not inherit OTEL
-context on its own).
+One user turn -> one Langfuse trace. Graph plumbing (__start__, ChannelWrite, …)
+is filtered out so traces stay LLM/tool-centric (same idea as azm builder demo).
 """
 
 from __future__ import annotations
@@ -10,9 +9,28 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
+from uuid import UUID
 
 logger = logging.getLogger(__name__)
+
+# LangGraph / LangChain noise we do not want as Langfuse observations.
+_NOISY_CHAIN_NAMES = frozenset(
+    {
+        "__start__",
+        "__end__",
+        "ChannelWrite",
+        "ChannelRead",
+        "Branch",
+        "RunnableSequence",
+        "RunnableParallel",
+        "RunnableLambda",
+        "RunnableAssign",
+        "RunnablePassthrough",
+        "_route",
+        "LangGraph",
+    }
+)
 
 
 def langfuse_enabled() -> bool:
@@ -21,23 +39,121 @@ def langfuse_enabled() -> bool:
     )
 
 
+def _is_noisy_chain_name(name: str) -> bool:
+    n = (name or "").strip()
+    if not n:
+        return True
+    if n in _NOISY_CHAIN_NAMES:
+        return True
+    if n.startswith("Channel") or n.startswith("_"):
+        return True
+    # LangGraph internal write nodes often look like "agent:..." or "[...]"
+    if n.startswith("[") and n.endswith("]"):
+        return True
+    return False
+
+
 def make_langfuse_handler(
     *,
     update_trace: bool = False,
     trace_context: dict[str, str] | None = None,
 ):
-    """Return a LangChain CallbackHandler, or None if Langfuse is not configured."""
+    """Return a filtering LangChain CallbackHandler, or None if not configured."""
     if not langfuse_enabled():
         return None
     try:
         from langfuse.langchain import CallbackHandler
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Langfuse handler unavailable: %s", exc)
+        return None
 
-        return CallbackHandler(
+    class CleanLangfuseHandler(CallbackHandler):
+        """Skip LangGraph plumbing spans; keep LLM, tools, and real node names."""
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._passthrough_runs: set[UUID] = set()
+
+        def on_chain_start(
+            self,
+            serialized: Optional[dict[str, Any]],
+            inputs: dict[str, Any],
+            *,
+            run_id: UUID,
+            parent_run_id: Optional[UUID] = None,
+            tags: Optional[list[str]] = None,
+            metadata: Optional[dict[str, Any]] = None,
+            **kwargs: Any,
+        ) -> Any:
+            name = self.get_langchain_run_name(serialized, **kwargs)
+            if _is_noisy_chain_name(name):
+                # Children attach to the same parent observation (no new span).
+                self._child_to_parent_run_id_map[run_id] = parent_run_id
+                parent_obs = self._get_parent_observation(parent_run_id)
+                # Only passthrough when parent is a real observation, not the client root.
+                if parent_obs is not self.client:
+                    self.runs[run_id] = parent_obs  # type: ignore[assignment]
+                    self._passthrough_runs.add(run_id)
+                return None
+            return super().on_chain_start(
+                serialized,
+                inputs,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                tags=tags,
+                metadata=metadata,
+                **kwargs,
+            )
+
+        def on_chain_end(
+            self,
+            outputs: dict[str, Any],
+            *,
+            run_id: UUID,
+            parent_run_id: Optional[UUID] = None,
+            **kwargs: Any,
+        ) -> Any:
+            if run_id in self._passthrough_runs:
+                self._passthrough_runs.discard(run_id)
+                self.runs.pop(run_id, None)
+                self._child_to_parent_run_id_map.pop(run_id, None)
+                return None
+            return super().on_chain_end(
+                outputs,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                **kwargs,
+            )
+
+        def on_chain_error(
+            self,
+            error: BaseException,
+            *,
+            run_id: UUID,
+            parent_run_id: Optional[UUID] = None,
+            tags: Optional[list[str]] = None,
+            **kwargs: Any,
+        ) -> None:
+            if run_id in self._passthrough_runs:
+                self._passthrough_runs.discard(run_id)
+                self.runs.pop(run_id, None)
+                self._child_to_parent_run_id_map.pop(run_id, None)
+                return None
+            return super().on_chain_error(
+                error,
+                run_id=run_id,
+                parent_run_id=parent_run_id,
+                tags=tags,
+                **kwargs,
+            )
+
+    try:
+        return CleanLangfuseHandler(
             update_trace=update_trace,
             trace_context=trace_context,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Langfuse handler unavailable: %s", exc)
+        logger.warning("Langfuse CleanLangfuseHandler init failed: %s", exc)
         return None
 
 
@@ -68,9 +184,6 @@ def langfuse_turn(
     client = get_client()
     tags = tags or ["harness", "turn"]
     turn_input = {"user_text": user_text, "session_id": session_id}
-    # Pin one trace id for the whole turn so every LangChain root (graph
-    # invoke, judge, fallback) lands in the same timeline — CallbackHandler
-    # otherwise opens a new trace per root run.
     trace_id = Langfuse.create_trace_id()
 
     with client.start_as_current_observation(
@@ -81,7 +194,6 @@ def langfuse_turn(
         metadata={"session_id": session_id},
     ) as root:
         handler = make_langfuse_handler(
-            # Keep trace name/input/output owned by this turn wrapper.
             update_trace=False,
             trace_context={
                 "trace_id": trace_id,
@@ -127,7 +239,50 @@ def langfuse_turn(
                         pass
                     raise
         finally:
-            flush_langfuse()
+            # Langfuse SDK exports on its background thread; do not block the
+            # turn path with client.flush(). Keep flush_langfuse() for shutdown.
+            pass
+
+
+def record_turn_context(ctx: dict[str, Any]) -> None:
+    """Attach ContextManager modules to the current Langfuse turn (not graph input)."""
+    if not langfuse_enabled() or not ctx:
+        return
+    try:
+        from langfuse import get_client
+
+        client = get_client()
+        payload = {
+            "user_md": (ctx.get("user_md") or "")[:2000],
+            "agent_md": (ctx.get("agent_md") or "")[:2000],
+            "ltm": (ctx.get("ltm") or "")[:2000],
+            "start_turns": (ctx.get("start_turns") or "")[:1500],
+            "compressed": (ctx.get("compressed") or "")[:800],
+            "middle_turns": (ctx.get("middle_turns") or "")[:1500],
+            "tail_turns": (ctx.get("tail_turns") or "")[:2000],
+            "datetime_line": ctx.get("datetime_line") or "",
+            "was_compressed": bool(ctx.get("was_compressed")),
+            "user_text": (ctx.get("user_text") or "")[:500],
+        }
+        with client.start_as_current_observation(
+            as_type="span",
+            name="context",
+            input=payload,
+            metadata={
+                "has_user_md": bool((ctx.get("user_md") or "").strip()),
+                "has_agent_md": bool((ctx.get("agent_md") or "").strip()),
+                "has_ltm": bool((ctx.get("ltm") or "").strip()),
+            },
+        ) as span:
+            span.update(
+                output={
+                    "has_user_md": bool((ctx.get("user_md") or "").strip()),
+                    "has_agent_md": bool((ctx.get("agent_md") or "").strip()),
+                    "has_ltm": bool((ctx.get("ltm") or "").strip()),
+                }
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Langfuse record_turn_context failed: %s", exc)
 
 
 def set_turn_output(config: dict[str, Any], *, reply: str) -> None:
@@ -155,7 +310,6 @@ def flush_langfuse() -> None:
         logger.warning("Langfuse flush failed: %s", exc)
 
 
-# Back-compat for any callers still using the old helper name.
 def langfuse_invoke_config(
     *,
     session_id: str,

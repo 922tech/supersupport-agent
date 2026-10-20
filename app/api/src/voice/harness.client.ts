@@ -4,6 +4,8 @@ import { ConfigService } from "@nestjs/config";
 export type HarnessTurnResult = {
   reply: string;
   sessionId: string;
+  /** True if harness already streamed TTS PCM for this turn. */
+  audioStreamed: boolean;
 };
 
 export type HarnessHistoryMessage = {
@@ -20,6 +22,12 @@ export type HarnessHistoryResult = {
 };
 
 export type HarnessStatusHandler = (text: string) => void;
+export type HarnessTokenHandler = (text: string) => void;
+export type HarnessTokenClearHandler = () => void;
+export type HarnessAudioStartHandler = (sampleRate: number) => void;
+export type HarnessAudioChunkHandler = (pcm: Buffer) => void;
+export type HarnessAudioEndHandler = () => void;
+export type HarnessAudioAbortHandler = () => void;
 
 export class TurnCancelledError extends Error {
   constructor(message = "Turn cancelled") {
@@ -41,7 +49,8 @@ export class HarnessClient {
   }
 
   /**
-   * Stream a turn from the harness (NDJSON). Invokes onStatus for wait lines.
+   * Stream a turn from the harness (NDJSON).
+   * Forwards status, tokens, and live TTS audio as they arrive.
    */
   async runTurn(
     transcript: string,
@@ -49,6 +58,12 @@ export class HarnessClient {
     interrupted = false,
     onStatus?: HarnessStatusHandler,
     signal?: AbortSignal,
+    onToken?: HarnessTokenHandler,
+    onTokenClear?: HarnessTokenClearHandler,
+    onAudioStart?: HarnessAudioStartHandler,
+    onAudioChunk?: HarnessAudioChunkHandler,
+    onAudioEnd?: HarnessAudioEndHandler,
+    onAudioAbort?: HarnessAudioAbortHandler,
   ): Promise<HarnessTurnResult> {
     if (signal?.aborted) {
       throw new TurnCancelledError();
@@ -81,6 +96,7 @@ export class HarnessClient {
     let buffer = "";
     let reply = "";
     let sid = sessionId ?? "";
+    let audioStreamed = false;
 
     const onAbort = () => {
       void reader.cancel().catch(() => undefined);
@@ -106,6 +122,8 @@ export class HarnessClient {
             reply?: string;
             session_id?: string;
             message?: string;
+            data?: string;
+            sampleRate?: number;
           };
           try {
             msg = JSON.parse(trimmed) as typeof msg;
@@ -114,6 +132,20 @@ export class HarnessClient {
           }
           if (msg.type === "status" && msg.text) {
             onStatus?.(msg.text);
+          } else if (msg.type === "token" && msg.text != null) {
+            onToken?.(msg.text);
+          } else if (msg.type === "token_clear") {
+            onTokenClear?.();
+          } else if (msg.type === "audio.start") {
+            audioStreamed = true;
+            onAudioStart?.(msg.sampleRate ?? 24000);
+          } else if (msg.type === "audio" && msg.data) {
+            audioStreamed = true;
+            onAudioChunk?.(Buffer.from(msg.data, "base64"));
+          } else if (msg.type === "audio.end") {
+            onAudioEnd?.();
+          } else if (msg.type === "audio.abort") {
+            onAudioAbort?.();
           } else if (msg.type === "final") {
             reply = msg.reply ?? "";
             sid = msg.session_id ?? sid;
@@ -138,7 +170,7 @@ export class HarnessClient {
       throw new TurnCancelledError();
     }
 
-    return { reply, sessionId: sid };
+    return { reply, sessionId: sid, audioStreamed };
   }
 
   async getHistory(sessionId: string): Promise<HarnessHistoryResult> {

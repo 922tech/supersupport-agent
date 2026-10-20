@@ -1,16 +1,21 @@
 /**
  * Continuous pcm16 playback via a pull-driven ScriptProcessor + ring buffer.
- * Avoids BufferSource gaps (silence/noise between scheduled chunks) by always
- * outputting a steady stream; underruns are clean zeros until more data arrives.
+ *
+ * Hardening vs "creep" / stretch:
+ * - Persist fractional resample phase across audio callbacks (was reset → drift).
+ * - Larger prebuffer before starting; re-buffer after underrun (don't play thin).
+ * - Underruns are clean zeros — never stretch samples to fill time.
  */
 
-const PREBUFFER_SEC = 0.45
-const RING_SEC = 12
+const PREBUFFER_SEC = 0.28
+const REBUFFER_SEC = 0.2
+const RING_SEC = 16
 
 export class AudioPlayback {
   private context: AudioContext | null = null
   private processor: ScriptProcessorNode | null = null
   private gain: GainNode | null = null
+  private driveOsc: OscillatorNode | null = null
   private sampleRate = 24000
   private playing = false
   private primed = false
@@ -22,6 +27,8 @@ export class AudioPlayback {
   private writePos = 0
   private readPos = 0
   private buffered = 0
+  /** Fractional source-sample phase for rate conversion (0..1). */
+  private readPhase = 0
 
   start(sampleRate = 24000): void {
     void this.stop()
@@ -33,8 +40,9 @@ export class AudioPlayback {
     this.writePos = 0
     this.readPos = 0
     this.buffered = 0
+    this.readPhase = 0
 
-    // Context at device rate; we resample from TTS rate → context rate in enqueue/process.
+    // Context at device rate; we resample from TTS rate → context rate in pull.
     this.context = new AudioContext()
     const ctx = this.context
     const ringLen = Math.max(1, Math.floor(sampleRate * RING_SEC))
@@ -44,8 +52,7 @@ export class AudioPlayback {
     this.gain.gain.value = 1
     this.gain.connect(ctx.destination)
 
-    // 1 in / 1 out — 0-input ScriptProcessor is flaky in some browsers and can
-    // leave garbage in the output buffer between underruns.
+    // 1 in / 1 out — 0-input ScriptProcessor is flaky in some browsers.
     this.processor = ctx.createScriptProcessor(4096, 1, 1)
     this.processor.onaudioprocess = (event) => {
       this.pull(event.outputBuffer.getChannelData(0), ctx.sampleRate)
@@ -53,10 +60,10 @@ export class AudioPlayback {
     // Drive the processor with silence so the callback keeps firing.
     const silence = ctx.createGain()
     silence.gain.value = 0
-    const osc = ctx.createOscillator()
-    osc.connect(silence)
+    this.driveOsc = ctx.createOscillator()
+    this.driveOsc.connect(silence)
     silence.connect(this.processor)
-    osc.start()
+    this.driveOsc.start()
     this.processor.connect(this.gain)
   }
 
@@ -93,7 +100,9 @@ export class AudioPlayback {
     this.writeFloats(samples)
 
     if (!this.primed) {
-      const need = Math.floor(this.sampleRate * PREBUFFER_SEC)
+      const need = Math.floor(
+        this.sampleRate * (this.ended ? REBUFFER_SEC : PREBUFFER_SEC),
+      )
       if (this.buffered >= need) {
         this.primed = true
         if (this.context?.state === "suspended") {
@@ -106,7 +115,6 @@ export class AudioPlayback {
   /** Mark end of stream; after ring drains, output stays silent. */
   flush(): void {
     this.ended = true
-    // Consume stray odd byte as silence (drop incomplete sample)
     this.oddByte = null
     if (!this.primed && this.buffered > 0) {
       this.primed = true
@@ -124,8 +132,18 @@ export class AudioPlayback {
     this.buffered = 0
     this.writePos = 0
     this.readPos = 0
+    this.readPhase = 0
     this.ring = null
 
+    if (this.driveOsc) {
+      try {
+        this.driveOsc.stop()
+        this.driveOsc.disconnect()
+      } catch {
+        /* ignore */
+      }
+      this.driveOsc = null
+    }
     if (this.processor) {
       this.processor.onaudioprocess = null
       try {
@@ -165,6 +183,7 @@ export class AudioPlayback {
         // Drop oldest sample to keep live
         this.readPos = (this.readPos + 1) % ring.length
         this.buffered--
+        this.readPhase = 0
       }
       ring[this.writePos] = s
       this.writePos = (this.writePos + 1) % ring.length
@@ -174,7 +193,7 @@ export class AudioPlayback {
 
   /**
    * Pull outputRate samples, resampling linearly from the TTS-rate ring.
-   * Before primed (or on underrun): write zeros — never leave stale buffer noise.
+   * Before primed (or on underrun): write zeros — never stretch to fill.
    */
   private pull(out: Float32Array, outputRate: number): void {
     out.fill(0)
@@ -182,27 +201,38 @@ export class AudioPlayback {
 
     const ratio = this.sampleRate / outputRate
     const ring = this.ring
-    let phase = 0
+    let phase = this.readPhase
     let read = this.readPos
     let left = this.buffered
+    let underrun = false
 
     for (let i = 0; i < out.length; i++) {
       if (left < 1) {
-        this.readPos = read
-        this.buffered = left
-        return
+        underrun = true
+        break
       }
-      out[i] = ring[read]!
+      const next = (read + 1) % ring.length
+      const a = ring[read]!
+      // If only one sample left, no interp neighbor — use a.
+      const b = left >= 2 ? ring[next]! : a
+      out[i] = a + (b - a) * phase
+
       phase += ratio
-      const step = Math.floor(phase)
-      if (step > 0) {
-        phase -= step
-        const advance = Math.min(step, left)
-        read = (read + advance) % ring.length
-        left -= advance
+      while (phase >= 1 && left >= 1) {
+        phase -= 1
+        read = (read + 1) % ring.length
+        left -= 1
       }
     }
+
     this.readPos = read
     this.buffered = left
+    this.readPhase = phase < 1 ? phase : 0
+
+    // After underrun mid-stream, pause until we rebuffer — avoids speed creep.
+    if (underrun && !this.ended) {
+      this.primed = false
+      this.readPhase = 0
+    }
   }
 }

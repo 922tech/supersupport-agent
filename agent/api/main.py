@@ -1,7 +1,10 @@
+import base64
 import json
 import queue
 import threading
 from pathlib import Path
+
+import os
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -9,6 +12,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+os.environ.setdefault("MEM0_TELEMETRY", "false")
 
 from harness.turn import get_turn_service, handle_turn  # noqa: E402
 
@@ -59,13 +63,42 @@ def turn(req: TurnRequest):
 
 @app.post("/v1/turn/stream")
 def turn_stream(req: TurnRequest):
-    """NDJSON stream of wait-status lines, then a final reply event."""
+    """NDJSON: status/token + live TTS audio chunks, then final reply."""
 
     def gen():
         q: queue.Queue = queue.Queue()
 
         def on_status(text: str) -> None:
             q.put({"type": "status", "text": text})
+
+        def on_token(text: str) -> None:
+            q.put({"type": "token", "text": text})
+
+        def on_token_clear() -> None:
+            q.put({"type": "token_clear"})
+
+        def on_audio_start(sample_rate: int) -> None:
+            q.put(
+                {
+                    "type": "audio.start",
+                    "format": "pcm16",
+                    "sampleRate": int(sample_rate or 24000),
+                }
+            )
+
+        def on_audio_chunk(pcm: bytes) -> None:
+            q.put(
+                {
+                    "type": "audio",
+                    "data": base64.b64encode(pcm).decode("ascii"),
+                }
+            )
+
+        def on_audio_end() -> None:
+            q.put({"type": "audio.end"})
+
+        def on_audio_abort() -> None:
+            q.put({"type": "audio.abort"})
 
         def worker() -> None:
             try:
@@ -74,6 +107,12 @@ def turn_stream(req: TurnRequest):
                     req.session_id,
                     interrupted=req.interrupted,
                     on_status=on_status,
+                    on_token=on_token,
+                    on_token_clear=on_token_clear,
+                    on_audio_start=on_audio_start,
+                    on_audio_chunk=on_audio_chunk,
+                    on_audio_end=on_audio_end,
+                    on_audio_abort=on_audio_abort,
                 )
                 q.put({"type": "final", "reply": reply, "session_id": sid})
             except Exception as exc:  # noqa: BLE001

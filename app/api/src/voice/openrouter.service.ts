@@ -23,10 +23,28 @@ export class OpenRouterService {
     };
   }
 
+  /** Faster Whisper for live partials while the user is still speaking. */
+  livePartialModel(): string {
+    return (
+      this.config.get<string>("OPENROUTER_STT_PARTIAL_MODEL") ??
+      "openai/whisper-large-v3-turbo"
+    );
+  }
+
+  /**
+   * Whisper via OpenRouter /audio/transcriptions (batch only — no SSE).
+   * Live captions = repeated calls on a growing PCM buffer (see VoiceGateway).
+   */
   async transcribeAudio(
     audio: Buffer,
     format: string,
     signal?: AbortSignal,
+    opts?: {
+      /** Override model (e.g. turbo for live partials). */
+      model?: string;
+      /** Partial path: return "" instead of throwing on empty/noise. */
+      lenient?: boolean;
+    },
   ): Promise<string> {
     if (signal?.aborted) {
       throw new TurnCancelledError();
@@ -34,8 +52,10 @@ export class OpenRouterService {
 
     const { apiKey, base } = this.apiBase();
     const sttModel =
+      opts?.model ??
       this.config.get<string>("OPENROUTER_STT_MODEL") ??
       "openai/whisper-large-v3";
+    const lenient = !!opts?.lenient;
 
     let payload = audio;
     let sendFormat = format === "pcm" ? "wav" : format;
@@ -44,12 +64,14 @@ export class OpenRouterService {
     }
     // Ensure even PCM payload length inside WAV
     if (payload.length < 44) {
+      if (lenient) return "";
       throw new Error("Audio too short — hold and speak a bit longer");
     }
 
     const b64 = payload.toString("base64");
     this.log.log(
-      `Transcribing ${audio.length} bytes as ${sendFormat} via ${sttModel} (transcriptions)`,
+      `Transcribing ${audio.length} bytes as ${sendFormat} via ${sttModel}` +
+        (lenient ? " (live partial)" : ""),
     );
 
     try {
@@ -77,11 +99,13 @@ export class OpenRouterService {
       if (!res.ok) {
         const msg = body.error?.message ?? JSON.stringify(body);
         this.log.error(`OpenRouter STT ${res.status}: ${msg}`);
+        if (lenient) return "";
         throw new Error(`STT failed: ${msg}`);
       }
 
       const text = (body.text ?? "").trim();
       if (!text || this.isBadTranscript(text)) {
+        if (lenient) return "";
         this.log.warn(`STT empty/bad transcript: ${JSON.stringify(text)}`);
         throw new Error(
           "Could not understand audio — hold the mic and speak clearly, then release",
@@ -98,6 +122,7 @@ export class OpenRouterService {
       ) {
         throw new TurnCancelledError();
       }
+      if (lenient) return "";
       throw e;
     }
   }

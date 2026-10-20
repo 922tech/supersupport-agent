@@ -1,3 +1,5 @@
+import { authHeaders, getAuthToken } from "./authToken"
+
 export type ChatSession = {
   id: string
   title: string
@@ -5,26 +7,28 @@ export type ChatSession = {
   updatedAt: number
 }
 
-const LIST_KEY = "supersupport_sessions"
 const ACTIVE_KEY = "supersupport_session_id"
 
-function readList(): ChatSession[] {
-  try {
-    const raw = localStorage.getItem(LIST_KEY)
-    if (!raw) return []
-    const parsed = JSON.parse(raw) as ChatSession[]
-    return Array.isArray(parsed) ? parsed : []
-  } catch {
-    return []
+const API_BASE =
+  import.meta.env.VITE_VOICE_API_URL ??
+  `${location.protocol}//${location.hostname}:3002`
+
+function toChatSession(row: {
+  sessionId?: string
+  id?: string
+  title?: string | null
+  createdAt?: string
+  updatedAt?: string
+}): ChatSession {
+  const id = (row.sessionId || row.id || "").trim()
+  const createdAt = row.createdAt ? Date.parse(row.createdAt) : Date.now()
+  const updatedAt = row.updatedAt ? Date.parse(row.updatedAt) : createdAt
+  return {
+    id,
+    title: (row.title || "").trim() || "New chat",
+    createdAt: Number.isFinite(createdAt) ? createdAt : Date.now(),
+    updatedAt: Number.isFinite(updatedAt) ? updatedAt : Date.now(),
   }
-}
-
-function writeList(sessions: ChatSession[]) {
-  localStorage.setItem(LIST_KEY, JSON.stringify(sessions))
-}
-
-export function loadSessions(): ChatSession[] {
-  return readList().sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
 export function loadActiveSessionId(): string {
@@ -36,36 +40,12 @@ export function loadActiveSessionId(): string {
 }
 
 export function setActiveSessionId(id: string) {
-  if (id) localStorage.setItem(ACTIVE_KEY, id)
-}
-
-/** Ensure session exists in the list; bump updatedAt; optional title. */
-export function upsertSession(
-  id: string,
-  opts?: { title?: string; touch?: boolean },
-): ChatSession[] {
-  if (!id) return loadSessions()
-  const now = Date.now()
-  const list = readList()
-  const i = list.findIndex((s) => s.id === id)
-  if (i >= 0) {
-    const cur = list[i]!
-    list[i] = {
-      ...cur,
-      title: opts?.title?.trim() || cur.title,
-      updatedAt: opts?.touch === false ? cur.updatedAt : now,
-    }
-  } else {
-    list.unshift({
-      id,
-      title: opts?.title?.trim() || "New chat",
-      createdAt: now,
-      updatedAt: now,
-    })
+  try {
+    if (id) localStorage.setItem(ACTIVE_KEY, id)
+    else localStorage.removeItem(ACTIVE_KEY)
+  } catch {
+    /* ignore */
   }
-  writeList(list)
-  setActiveSessionId(id)
-  return loadSessions()
 }
 
 export function createSessionId(): string {
@@ -75,18 +55,100 @@ export function createSessionId(): string {
   return `sess-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
 }
 
-export function renameSession(id: string, title: string): ChatSession[] {
-  return upsertSession(id, { title, touch: false })
+/** GET /sessions — source of truth for the sidebar list. */
+export async function fetchSessions(): Promise<ChatSession[]> {
+  if (!getAuthToken()) return []
+  const res = await fetch(`${API_BASE}/sessions`, {
+    headers: authHeaders(),
+  })
+  if (!res.ok) {
+    throw new Error(`Sessions ${res.status}`)
+  }
+  const body = (await res.json()) as {
+    sessions?: {
+      sessionId?: string
+      id?: string
+      title?: string | null
+      createdAt?: string
+      updatedAt?: string
+    }[]
+  }
+  return (body.sessions ?? [])
+    .map(toChatSession)
+    .filter((s) => s.id)
+    .sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
-export function deleteSession(id: string): { sessions: ChatSession[]; activeId: string } {
-  const list = readList().filter((s) => s.id !== id)
-  writeList(list)
-  let active = loadActiveSessionId()
-  if (active === id) {
-    active = list[0]?.id ?? ""
-    if (active) setActiveSessionId(active)
-    else localStorage.removeItem(ACTIVE_KEY)
+/** POST /sessions — create or touch a mapping. */
+export async function createOrTouchSession(
+  sessionId: string,
+  title?: string,
+): Promise<ChatSession> {
+  const res = await fetch(`${API_BASE}/sessions`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      sessionId,
+      title: title?.trim() || undefined,
+    }),
+  })
+  if (!res.ok) {
+    throw new Error(`Create session ${res.status}`)
   }
-  return { sessions: loadSessions(), activeId: active }
+  const body = (await res.json()) as {
+    sessionId: string
+    title?: string | null
+    createdAt?: string
+    updatedAt?: string
+  }
+  setActiveSessionId(body.sessionId)
+  return toChatSession(body)
+}
+
+/** PUT /sessions/:id — update title / bump activity. */
+export async function updateSession(
+  sessionId: string,
+  title?: string,
+): Promise<ChatSession> {
+  const res = await fetch(
+    `${API_BASE}/sessions/${encodeURIComponent(sessionId)}`,
+    {
+      method: "PUT",
+      headers: {
+        ...authHeaders(),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ title: title?.trim() || undefined }),
+    },
+  )
+  if (!res.ok) {
+    throw new Error(`Update session ${res.status}`)
+  }
+  const body = (await res.json()) as {
+    sessionId: string
+    title?: string | null
+    createdAt?: string
+    updatedAt?: string
+  }
+  return toChatSession({
+    ...body,
+    createdAt: body.createdAt,
+  })
+}
+
+/** DELETE /sessions/:id */
+export async function deleteRemoteSession(sessionId: string): Promise<void> {
+  const res = await fetch(
+    `${API_BASE}/sessions/${encodeURIComponent(sessionId)}`,
+    {
+      method: "DELETE",
+      headers: authHeaders(),
+    },
+  )
+  if (!res.ok && res.status !== 404) {
+    throw new Error(`Delete session ${res.status}`)
+  }
 }

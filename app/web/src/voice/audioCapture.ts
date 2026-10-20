@@ -1,4 +1,6 @@
-/** Record mic to in-memory pcm16 @ 16 kHz; return the full buffer on stop (no streaming). */
+/** Capture mic as pcm16 @ 16 kHz; optionally stream frames via onChunk while recording. */
+
+export type PcmChunkHandler = (pcm: ArrayBuffer) => void
 
 function floatTo16BitPCM(input: Float32Array): Int16Array {
   const out = new Int16Array(input.length)
@@ -24,6 +26,10 @@ function resampleTo16k(input: Float32Array, inputRate: number): Float32Array {
   return out
 }
 
+function int16ToArrayBuffer(pcm: Int16Array): ArrayBuffer {
+  return pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength)
+}
+
 export class AudioCapture {
   private stream: MediaStream | null = null
   private context: AudioContext | null = null
@@ -32,10 +38,18 @@ export class AudioCapture {
   private mute: GainNode | null = null
   private chunks: Int16Array[] = []
   private recording = false
+  private onChunk: PcmChunkHandler | null = null
+  /** Coalesce ~100ms @ 16 kHz pcm16 before sending. */
+  private pendingSend: Int16Array[] = []
+  private pendingSamples = 0
+  private readonly sendEverySamples = 1600 // 100ms
 
-  async start(): Promise<void> {
+  async start(onChunk?: PcmChunkHandler): Promise<void> {
     await this.discard()
     this.chunks = []
+    this.pendingSend = []
+    this.pendingSamples = 0
+    this.onChunk = onChunk ?? null
     this.recording = true
 
     this.stream = await navigator.mediaDevices.getUserMedia({
@@ -60,7 +74,15 @@ export class AudioCapture {
       if (!this.recording) return
       const input = event.inputBuffer.getChannelData(0)
       const mono = resampleTo16k(input, ctx.sampleRate)
-      this.chunks.push(floatTo16BitPCM(mono))
+      const pcm = floatTo16BitPCM(mono)
+      this.chunks.push(pcm)
+      if (this.onChunk) {
+        this.pendingSend.push(pcm)
+        this.pendingSamples += pcm.length
+        if (this.pendingSamples >= this.sendEverySamples) {
+          this.flushPending(false)
+        }
+      }
     }
 
     this.source.connect(this.processor)
@@ -69,18 +91,20 @@ export class AudioCapture {
   }
 
   /**
-   * Stop recording and return pcm16 LE mono @ 16 kHz as a single ArrayBuffer.
-   * Empty if nothing was captured.
+   * Stop recording, flush any coalesced stream frames, return full pcm buffer
+   * (also useful if the caller did not stream).
    */
   async stop(): Promise<ArrayBuffer> {
     this.recording = false
 
     // Let the last ScriptProcessor quantum flush into chunks.
     await new Promise((r) => setTimeout(r, 40))
+    this.flushPending(true)
 
     const pcm = this.mergeChunks()
     await this.teardownGraph()
     this.chunks = []
+    this.onChunk = null
     return pcm
   }
 
@@ -88,7 +112,28 @@ export class AudioCapture {
   async discard(): Promise<void> {
     this.recording = false
     this.chunks = []
+    this.pendingSend = []
+    this.pendingSamples = 0
+    this.onChunk = null
     await this.teardownGraph()
+  }
+
+  private flushPending(force: boolean): void {
+    if (!this.onChunk || this.pendingSamples === 0) return
+    if (!force && this.pendingSamples < this.sendEverySamples) return
+    let total = 0
+    for (const c of this.pendingSend) total += c.length
+    const merged = new Int16Array(total)
+    let offset = 0
+    for (const c of this.pendingSend) {
+      merged.set(c, offset)
+      offset += c.length
+    }
+    this.pendingSend = []
+    this.pendingSamples = 0
+    if (merged.length > 0) {
+      this.onChunk(int16ToArrayBuffer(merged))
+    }
   }
 
   private mergeChunks(): ArrayBuffer {

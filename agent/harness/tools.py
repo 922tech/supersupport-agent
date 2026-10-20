@@ -10,21 +10,41 @@ from typing import Literal
 from langchain_core.tools import tool
 
 from harness.config import get_settings
-from harness.repos.memory import FileSessionMemoryRepository
-from harness.runtime import current_session_id
+from harness.clients import get_history_repo, get_kb_retriever, get_memory_repo
+from harness.runtime import current_session_id, current_user_id
 from harness.token_budget import TokenBudget
 
 Target = Literal["user", "agent"]
 Op = Literal["append", "patch"]
 
 
-def _memory_repo() -> FileSessionMemoryRepository:
-    return FileSessionMemoryRepository()
+def _memory_repo():
+    return get_memory_repo()
 
 
 def _budget_for(target: str) -> int:
     s = get_settings()
     return s.budget_user_md if target == "user" else s.budget_agent_md
+
+
+def _ids_for(target: str) -> tuple[str, str] | str:
+    """Return (session_id, user_id) or an error JSON string."""
+    session_id = current_session_id.get()
+    user_id = (current_user_id.get() or get_settings().ltm_user_id or "").strip()
+    if target == "user":
+        if not user_id:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "NO_USER",
+                    "hint": "Internal: user id missing for USER.md",
+                }
+            )
+    elif not session_id:
+        return json.dumps(
+            {"ok": False, "error": "NO_SESSION", "hint": "Internal: session missing"}
+        )
+    return session_id or "", user_id
 
 
 @tool
@@ -34,21 +54,20 @@ def memory_edit(
     text: str,
     find: str | None = None,
 ) -> str:
-    """Edit session memory file USER.md (target=user) or AGENT.md (target=agent).
+    """Edit USER.md (target=user, durable per user across sessions) or AGENT.md (target=agent, per chat session).
 
     op=append: append text at end.
     op=patch: replace exact substring `find` with `text` (find required, must be unique).
     If the result would exceed the file token budget, returns MEMORY_TOO_LONG and does not write —
     then patch/replace a larger existing section instead of appending more.
     """
-    session_id = current_session_id.get()
-    if not session_id:
-        return json.dumps(
-            {"ok": False, "error": "NO_SESSION", "hint": "Internal: session missing"}
-        )
+    ids = _ids_for(target)
+    if isinstance(ids, str):
+        return ids
+    session_id, user_id = ids
 
     repo = _memory_repo()
-    current = repo.read(session_id, target)
+    current = repo.read(session_id, target, user_id=user_id)
     max_tokens = _budget_for(target)
 
     if op == "append":
@@ -107,7 +126,7 @@ def memory_edit(
             }
         )
 
-    repo.write(session_id, target, new_content)
+    repo.write(session_id, target, new_content, user_id=user_id)
     return json.dumps(
         {
             "ok": True,
@@ -115,17 +134,19 @@ def memory_edit(
             "op": op,
             "tokens_used": used,
             "tokens_max": max_tokens,
+            "scope": "user" if target == "user" else "session",
         }
     )
 
 
 @tool
 def memory_read(target: Target) -> str:
-    """Read the current session USER.md (user) or AGENT.md (agent) memory file."""
-    session_id = current_session_id.get()
-    if not session_id:
+    """Read USER.md (per user across sessions) or AGENT.md (per chat session)."""
+    ids = _ids_for(target)
+    if isinstance(ids, str):
         return ""
-    return _memory_repo().read(session_id, target) or ""
+    session_id, user_id = ids
+    return _memory_repo().read(session_id, target, user_id=user_id) or ""
 
 
 @tool
@@ -141,8 +162,6 @@ def retrieve_kb(
     is enough. May be called in parallel with list_pages in the same step.
     Returns ranked snippets with page metadata.
     """
-    from kb.retriever import OpenSearchKbRetriever
-
     meta = {}
     if page_name:
         meta["page_name"] = page_name
@@ -150,7 +169,7 @@ def retrieve_kb(
     if not q and not meta:
         return json.dumps({"ok": False, "error": "EMPTY_QUERY", "hits": []})
     try:
-        hits = OpenSearchKbRetriever().retrieve(
+        hits = get_kb_retriever().retrieve(
             query=q, metadata=meta or None, top_k=max(1, min(int(top_k), 20))
         )
     except Exception as exc:  # noqa: BLE001
@@ -173,9 +192,11 @@ def retrieve_kb(
 def search_session(query: str, top_k: int = 5) -> str:
     """Search earlier turns in the current chat session (full-text over history).
 
-    Use when the user refers to something said earlier that may be outside the
-    recent context window. Returns ranked matching turns with role and content.
-    Does not search other sessions or the product knowledge base (use retrieve_kb).
+    Returns matching turns with role and content (including full prior tool outputs).
+    Does not search other sessions or the knowledge base.
+    To fetch a stubbed tool result from context, pass query as ref=<turn_id>.
+    Use ONLY when user has referred to something about past BUT you cannot see it right now
+        "conversations: 'what did we do about X', 'where did we leave Y', 'did you do Z'" (whilst you dont know about X,Y,Z)
     """
     session_id = current_session_id.get()
     if not session_id:
@@ -187,10 +208,8 @@ def search_session(query: str, top_k: int = 5) -> str:
         return json.dumps(
             {"ok": False, "error": "EMPTY_QUERY", "hits": []}
         )
-    from harness.repos.history import OpenSearchHistoryRepository
-
     try:
-        hits = OpenSearchHistoryRepository().search_session(
+        hits = get_history_repo().search_session(
             session_id, q, top_k=max(1, min(int(top_k), 20))
         )
     except Exception as exc:  # noqa: BLE001
@@ -202,6 +221,8 @@ def search_session(query: str, top_k: int = 5) -> str:
             "role": m.role,
             "content": m.content,
             "turn_id": m.turn_id,
+            "tool_name": m.tool_name,
+            "tool_call_id": m.tool_call_id,
             "created_at": m.created_at,
             "score": score,
         }
@@ -223,14 +244,12 @@ def list_pages() -> str:
     list_pages and retrieve_kb together in the same step (parallel tool calls).
     Then call retrieve_kb with query and/or page_name for the pages you need.
     """
-    from kb.retriever import OpenSearchKbRetriever
-
     try:
-        pages = OpenSearchKbRetriever().list_pages()
+        pages = get_kb_retriever().list_pages()
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"ok": False, "error": str(exc), "pages": []})
     return json.dumps({"ok": True, "pages": pages}, ensure_ascii=False)
 
 
-ALL_TOOLS = [memory_edit, memory_read, list_pages, retrieve_kb, search_session]
+ALL_TOOLS = [memory_edit, list_pages, retrieve_kb, search_session]
 

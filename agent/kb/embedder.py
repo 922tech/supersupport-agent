@@ -40,21 +40,18 @@ class OpenSearchEmbedder(Embedder):
     ) -> None:
         self._settings = settings or get_settings()
         self._index = index or self._settings.opensearch_kb_index
-        self._embed = embedding_client or OpenAIEmbeddingClient(self._settings)
-        self._client = client or OpenSearch(
-            hosts=[
-                {
-                    "host": self._settings.opensearch_host,
-                    "port": self._settings.opensearch_port,
-                }
-            ],
-            http_auth=(
-                self._settings.opensearch_user,
-                self._settings.opensearch_password,
-            ),
-            use_ssl=False,
-            verify_certs=False,
-        )
+        if embedding_client is not None:
+            self._embed = embedding_client
+        else:
+            from harness.clients import get_embedding_client
+
+            self._embed = get_embedding_client()
+        if client is not None:
+            self._client = client
+        else:
+            from harness.clients import get_opensearch_client
+
+            self._client = get_opensearch_client()
         self._ready = False
 
     def ensure_ready(self) -> None:

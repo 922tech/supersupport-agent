@@ -10,8 +10,11 @@ class Settings:
     openrouter_api_key: str
     openrouter_model: str
     openrouter_judge_model: str
+    openrouter_ltm_model: str
     openrouter_base_url: str
     openrouter_embedding_model: str
+    openrouter_tts_model: str
+    openrouter_tts_voice: str
     embedding_dims: int
     http_proxy: str
     opensearch_host: str
@@ -21,6 +24,7 @@ class Settings:
     opensearch_history_index: str
     opensearch_mem0_index: str
     opensearch_kb_index: str
+    opensearch_checkpoint_index: str
     session_data_dir: Path
     # context budgets (approx tokens ~ chars/4)
     budget_system: int = 800
@@ -32,7 +36,7 @@ class Settings:
     budget_tail_turns: int = 2500
     budget_ltm: int = 600
     ltm_user_id: str = "supersupport-default-user"
-    ltm_every_n_turns: int = 3
+    ltm_every_n_turns: int = 1
     judge_max_rounds: int = 2
     budget_total: int = 8500
     start_n: int = 2
@@ -45,9 +49,12 @@ class Settings:
         default_sessions = root / "data" / "sessions"
         return cls(
             openrouter_api_key=os.environ.get("OPENROUTER_API_KEY", ""),
-            openrouter_model=os.getenv("OPENROUTER_MODEL", "openai/gpt-5"),
+            openrouter_model=os.getenv("OPENROUTER_MODEL", "openai/gpt-oss-20b"),
             openrouter_judge_model=os.getenv(
                 "OPENROUTER_JUDGE_MODEL", "qwen/qwen3.7-plus"
+            ),
+            openrouter_ltm_model=os.getenv(
+                "OPENROUTER_LTM_MODEL", "openai/gpt-5-nano"
             ),
             openrouter_base_url=os.getenv(
                 "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"
@@ -55,6 +62,10 @@ class Settings:
             openrouter_embedding_model=os.getenv(
                 "OPENROUTER_EMBEDDING_MODEL", "openai/text-embedding-3-large"
             ),
+            openrouter_tts_model=os.getenv(
+                "OPENROUTER_TTS_MODEL", "google/gemini-2.5-flash-preview-tts"
+            ),
+            openrouter_tts_voice=os.getenv("OPENROUTER_TTS_VOICE", "Kore"),
             embedding_dims=int(os.getenv("EMBEDDING_DIMS", "3072")),
             http_proxy=os.getenv("HTTP_PROXY", "http://127.0.0.1:1085"),
             opensearch_host=os.getenv("OPENSEARCH_HOST", "127.0.0.1"),
@@ -66,13 +77,16 @@ class Settings:
             ),
             opensearch_mem0_index=os.getenv("OPENSEARCH_MEM0_INDEX", "mem0_memories"),
             opensearch_kb_index=os.getenv("OPENSEARCH_KB_INDEX", "supersupport_kb"),
+            opensearch_checkpoint_index=os.getenv(
+                "OPENSEARCH_CHECKPOINT_INDEX", "supersupport_checkpoints"
+            ),
             session_data_dir=Path(
                 os.getenv("SESSION_DATA_DIR", str(default_sessions))
             ),
             ltm_user_id=os.getenv(
                 "LTM_USER_ID", "supersupport-default-user"
             ),
-            ltm_every_n_turns=int(os.getenv("LTM_EVERY_N_TURNS", "3")),
+            ltm_every_n_turns=int(os.getenv("LTM_EVERY_N_TURNS", "1")),
             judge_max_rounds=int(os.getenv("JUDGE_MAX_ROUNDS", "2")),
         )
 

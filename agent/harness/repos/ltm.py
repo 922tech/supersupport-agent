@@ -5,6 +5,11 @@ import os
 from abc import ABC, abstractmethod
 from typing import Any
 
+import os
+
+# mem0 ships PostHog telemetry; disable before Memory is constructed.
+os.environ.setdefault("MEM0_TELEMETRY", "false")
+
 from mem0 import Memory
 
 from harness.config import Settings, get_settings
@@ -30,9 +35,9 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
     mem0 LTM:
       - vectors (+ payload metadata) -> OpenSearch
       - mem0 history                 -> local SQLite (history_db_path)
-      - LLM/embed                   -> OpenRouter (models from Settings / .env)
+      - LLM/embed                   -> OpenRouter
 
-    Do not dual-write metadata by hand — mem0 stores it on add/search.
+    Fact-extraction uses OPENROUTER_LTM_MODEL (not the main SuperSupport model).
     """
 
     def __init__(self, settings: Settings | None = None) -> None:
@@ -57,17 +62,19 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
     def _build_memory(self) -> Memory:
         s = self._settings
         self._apply_network_env()
+        # Prefer a small/fast model for fact extraction — main agent model (e.g. gpt-5)
+        # is slow and can yield empty extraction under tool/reasoning pressure.
+        ltm_model = s.openrouter_ltm_model
         config: dict[str, Any] = {
             "llm": {
                 "provider": "openai",
                 "config": {
-                    "model": s.openrouter_model,
+                    "model": ltm_model,
                     "api_key": s.openrouter_api_key,
                     "openai_base_url": s.openrouter_base_url,
                     "openrouter_base_url": s.openrouter_base_url,
                     "temperature": 0.1,
-                    # gpt-5-nano spends budget on reasoning; keep headroom for tool calls
-                    "max_tokens": 4000,
+                    "max_tokens": 2000,
                 },
             },
             "embedder": {
@@ -96,6 +103,14 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
             "history_db_path": str(s.session_data_dir.parent / "mem0_history.db"),
             "version": "v1.1",
         }
+        logger.info(
+            "mem0 client: index=%s host=%s:%s ltm_model=%s user=%s",
+            s.opensearch_mem0_index,
+            s.opensearch_host,
+            s.opensearch_port,
+            ltm_model,
+            s.ltm_user_id,
+        )
         return Memory.from_config(config)
 
     @property
@@ -138,16 +153,31 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
     def remember(self, session_id: str, messages: list[dict[str, str]]) -> None:
         """Extract memories for the hardcoded inter-session user_id."""
         if not messages:
+            logger.info("mem0 remember skipped: empty messages session=%s", session_id)
             return
         user_id = self._settings.ltm_user_id
         try:
-            self.memory.add(
+            result = self.memory.add(
                 messages,
                 user_id=user_id,
                 metadata={"session_id": session_id or "", "user_id": user_id},
             )
+            rows = result.get("results") if isinstance(result, dict) else None
+            n = len(rows) if isinstance(rows, list) else 0
+            logger.info(
+                "mem0 remember ok user=%s session=%s in_msgs=%d extracted=%d",
+                user_id,
+                session_id,
+                len(messages),
+                n,
+            )
+            if n == 0:
+                logger.info(
+                    "mem0 extracted 0 memories (model may have found nothing durable) session=%s",
+                    session_id,
+                )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("mem0 add failed: %s", exc)
+            logger.warning("mem0 add failed session=%s: %s", session_id, exc)
 
 
 HonchoLongTermMemoryRepository = Mem0LongTermMemoryRepository

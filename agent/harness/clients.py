@@ -1,0 +1,126 @@
+"""Process-wide shared clients (OpenSearch, embeddings, repos)."""
+
+from __future__ import annotations
+
+import threading
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from opensearchpy import OpenSearch
+
+    from harness.repos.checkpoint import OpenSearchCheckpointRepository
+    from harness.repos.history import OpenSearchHistoryRepository
+    from harness.repos.ltm import Mem0LongTermMemoryRepository
+    from harness.repos.memory import FileSessionMemoryRepository
+    from kb.embedding_client import OpenAIEmbeddingClient
+    from kb.retriever import OpenSearchKbRetriever
+
+_lock = threading.Lock()
+_os_client: OpenSearch | None = None
+_embed_client: OpenAIEmbeddingClient | None = None
+_history_repo: OpenSearchHistoryRepository | None = None
+_checkpoint_repo: OpenSearchCheckpointRepository | None = None
+_memory_repo: FileSessionMemoryRepository | None = None
+_ltm_repo: Mem0LongTermMemoryRepository | None = None
+_kb_retriever: OpenSearchKbRetriever | None = None
+
+
+def get_opensearch_client() -> OpenSearch:
+    """One OpenSearch client for history + KB + checkpoints."""
+    global _os_client
+    if _os_client is not None:
+        return _os_client
+    with _lock:
+        if _os_client is None:
+            from opensearchpy import OpenSearch
+
+            from harness.config import get_settings
+
+            s = get_settings()
+            _os_client = OpenSearch(
+                hosts=[{"host": s.opensearch_host, "port": s.opensearch_port}],
+                http_auth=(s.opensearch_user, s.opensearch_password),
+                use_ssl=False,
+                verify_certs=False,
+            )
+        return _os_client
+
+
+def get_embedding_client() -> OpenAIEmbeddingClient:
+    global _embed_client
+    if _embed_client is not None:
+        return _embed_client
+    with _lock:
+        if _embed_client is None:
+            from kb.embedding_client import OpenAIEmbeddingClient
+
+            _embed_client = OpenAIEmbeddingClient()
+        return _embed_client
+
+
+def get_history_repo() -> OpenSearchHistoryRepository:
+    global _history_repo
+    if _history_repo is not None:
+        return _history_repo
+    # Resolve OpenSearch outside the lock to avoid nested-lock deadlock.
+    client = get_opensearch_client()
+    with _lock:
+        if _history_repo is None:
+            from harness.repos.history import OpenSearchHistoryRepository
+
+            _history_repo = OpenSearchHistoryRepository(client=client)
+        return _history_repo
+
+
+def get_checkpoint_repo() -> OpenSearchCheckpointRepository:
+    global _checkpoint_repo
+    if _checkpoint_repo is not None:
+        return _checkpoint_repo
+    client = get_opensearch_client()
+    with _lock:
+        if _checkpoint_repo is None:
+            from harness.repos.checkpoint import OpenSearchCheckpointRepository
+
+            _checkpoint_repo = OpenSearchCheckpointRepository(client=client)
+        return _checkpoint_repo
+
+
+def get_memory_repo() -> FileSessionMemoryRepository:
+    global _memory_repo
+    if _memory_repo is not None:
+        return _memory_repo
+    with _lock:
+        if _memory_repo is None:
+            from harness.repos.memory import FileSessionMemoryRepository
+
+            _memory_repo = FileSessionMemoryRepository()
+        return _memory_repo
+
+
+def get_ltm_repo() -> Mem0LongTermMemoryRepository:
+    global _ltm_repo
+    if _ltm_repo is not None:
+        return _ltm_repo
+    with _lock:
+        if _ltm_repo is None:
+            from harness.repos.ltm import Mem0LongTermMemoryRepository
+
+            _ltm_repo = Mem0LongTermMemoryRepository()
+        return _ltm_repo
+
+
+def get_kb_retriever() -> OpenSearchKbRetriever:
+    global _kb_retriever
+    if _kb_retriever is not None:
+        return _kb_retriever
+    client = get_opensearch_client()
+    embed = get_embedding_client()
+    with _lock:
+        if _kb_retriever is None:
+            from kb.retriever import OpenSearchKbRetriever
+
+            _kb_retriever = OpenSearchKbRetriever(
+                client=client,
+                embedding_client=embed,
+            )
+        return _kb_retriever

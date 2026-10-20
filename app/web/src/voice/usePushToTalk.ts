@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { AudioCapture } from "./audioCapture"
 import { AudioPlayback } from "./audioPlayback"
+import { authHeaders, getAuthToken, voiceWsUrl } from "./authToken"
 import {
   type ChatSession,
+  createOrTouchSession,
   createSessionId,
+  deleteRemoteSession,
+  fetchSessions,
   loadActiveSessionId,
-  loadSessions,
   setActiveSessionId,
-  upsertSession,
-  deleteSession as removeSession,
+  updateSession,
 } from "./sessions"
 
 export type VoiceStatus =
@@ -36,6 +38,7 @@ type ServerMsg = {
   sessionId?: string
   format?: string
   sampleRate?: number
+  partial?: boolean
 }
 
 const WS_URL =
@@ -57,7 +60,7 @@ export function usePushToTalk() {
   const [liveStatus, setLiveStatus] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [historyLoading, setHistoryLoading] = useState(false)
-  const [sessions, setSessions] = useState<ChatSession[]>(() => loadSessions())
+  const [sessions, setSessions] = useState<ChatSession[]>([])
   const [sessionId, setSessionId] = useState(() => loadActiveSessionId())
   const wsRef = useRef<WebSocket | null>(null)
   const captureRef = useRef(new AudioCapture())
@@ -65,8 +68,25 @@ export function usePushToTalk() {
   const holdingRef = useRef(false)
   const sessionRef = useRef(sessionId)
   const pendingUserIdRef = useRef<string | null>(null)
+  const pendingAssistantIdRef = useRef<string | null>(null)
+  const micBytesSentRef = useRef(0)
   const historyAbortRef = useRef<AbortController | null>(null)
   sessionRef.current = sessionId
+
+  const refreshSessions = useCallback(async () => {
+    if (!getAuthToken()) {
+      setSessions([])
+      return [] as ChatSession[]
+    }
+    try {
+      const list = await fetchSessions()
+      setSessions(list)
+      return list
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load sessions")
+      return [] as ChatSession[]
+    }
+  }, [])
 
   const loadHistory = useCallback(async (id: string) => {
     historyAbortRef.current?.abort()
@@ -82,7 +102,7 @@ export function usePushToTalk() {
     try {
       const res = await fetch(
         `${API_BASE}/sessions/${encodeURIComponent(id)}/history`,
-        { signal: ac.signal },
+        { signal: ac.signal, headers: authHeaders() },
       )
       if (!res.ok) {
         throw new Error(`History ${res.status}`)
@@ -116,20 +136,30 @@ export function usePushToTalk() {
     }
   }, [])
 
-  // Load history for the active session on first paint / refresh.
+  // Sidebar list comes from Nest GET /sessions (not localStorage).
   useEffect(() => {
-    const id = loadActiveSessionId()
-    if (id) void loadHistory(id)
-    return () => {
-      historyAbortRef.current?.abort()
+    if (!getAuthToken()) {
+      setSessions([])
+      return
     }
-  }, [loadHistory])
+    void (async () => {
+      const list = await refreshSessions()
+      const active = loadActiveSessionId()
+      if (active && list.some((s) => s.id === active)) {
+        setSessionId(active)
+        void loadHistory(active)
+      } else if (list[0]) {
+        setSessionId(list[0].id)
+        setActiveSessionId(list[0].id)
+        void loadHistory(list[0].id)
+      }
+    })()
+  }, [refreshSessions, loadHistory])
 
-  const applySessionId = useCallback((id: string, titleHint?: string) => {
+  const applySessionId = useCallback((id: string) => {
     if (!id) return
     setSessionId(id)
     setActiveSessionId(id)
-    setSessions(upsertSession(id, { title: titleHint, touch: true }))
     const ws = wsRef.current
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "session.start", sessionId: id }))
@@ -144,8 +174,6 @@ export function usePushToTalk() {
       setLiveStatus("")
       pendingUserIdRef.current = null
       setError(null)
-      // Always (re)load history — including re-clicking the active session
-      // after a refresh when messages start empty.
       if (id !== sessionRef.current) {
         setMessages([])
         applySessionId(id)
@@ -161,7 +189,7 @@ export function usePushToTalk() {
     [applySessionId, loadHistory],
   )
 
-  const newSession = useCallback(() => {
+  const newSession = useCallback(async () => {
     const id = createSessionId()
     void playbackRef.current.stop()
     historyAbortRef.current?.abort()
@@ -171,19 +199,37 @@ export function usePushToTalk() {
     pendingUserIdRef.current = null
     setError(null)
     setHistoryLoading(false)
-    applySessionId(id, "New chat")
-  }, [applySessionId])
+    applySessionId(id)
+    try {
+      await createOrTouchSession(id, "New chat")
+      await refreshSessions()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to create session")
+    }
+    const ws = wsRef.current
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "session.start", sessionId: id }))
+    }
+  }, [applySessionId, refreshSessions])
 
   const deleteSession = useCallback(
-    (id: string) => {
-      const { sessions: next, activeId } = removeSession(id)
-      setSessions(next)
-      if (activeId !== sessionRef.current) {
+    async (id: string) => {
+      try {
+        await deleteRemoteSession(id)
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to delete session")
+        return
+      }
+      const list = await refreshSessions()
+      const activeId =
+        sessionRef.current === id ? list[0]?.id ?? "" : sessionRef.current
+      if (sessionRef.current === id) {
         void playbackRef.current.stop()
         setPendingTranscript("")
         setLiveStatus("")
         pendingUserIdRef.current = null
         setSessionId(activeId)
+        setActiveSessionId(activeId)
         if (activeId) {
           const ws = wsRef.current
           if (ws && ws.readyState === WebSocket.OPEN) {
@@ -199,27 +245,46 @@ export function usePushToTalk() {
         }
       }
     },
-    [loadHistory],
+    [loadHistory, refreshSessions],
   )
 
   const connect = useCallback(() => {
     if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) return
+    if (!getAuthToken()) {
+      setError("Missing JWT — set localStorage access_token (or VITE_JWT)")
+      setStatus("error")
+      return
+    }
     setStatus("connecting")
     setError(null)
-    const ws = new WebSocket(WS_URL)
+    const ws = new WebSocket(voiceWsUrl(WS_URL))
     ws.binaryType = "arraybuffer"
     ws.onopen = () => {
       setStatus("ready")
-      let sid = sessionRef.current
-      if (!sid) {
-        sid = createSessionId()
-        applySessionId(sid, "New chat")
-        setMessages([])
-      } else {
-        setSessions(upsertSession(sid))
-        ws.send(JSON.stringify({ type: "session.start", sessionId: sid }))
-        void loadHistory(sid)
-      }
+      void (async () => {
+        let list = await refreshSessions()
+        let sid = sessionRef.current
+        if (sid && list.some((s) => s.id === sid)) {
+          applySessionId(sid)
+        } else if (list[0]) {
+          sid = list[0].id
+          applySessionId(sid)
+        } else {
+          sid = createSessionId()
+          applySessionId(sid)
+          setMessages([])
+          try {
+            await createOrTouchSession(sid, "New chat")
+            list = await refreshSessions()
+          } catch {
+            /* WS session.start also upserts */
+          }
+        }
+        if (ws.readyState === WebSocket.OPEN && sid) {
+          ws.send(JSON.stringify({ type: "session.start", sessionId: sid }))
+        }
+        if (sid) void loadHistory(sid)
+      })()
     }
     ws.onclose = () => {
       wsRef.current = null
@@ -250,7 +315,9 @@ export function usePushToTalk() {
             msg.text.trim().length > 40
               ? msg.text.trim().slice(0, 40) + "…"
               : msg.text.trim()
-          setSessions(upsertSession(sid, { title: short }))
+          void updateSession(sid, short)
+            .then(() => refreshSessions())
+            .catch(() => undefined)
         }
         const uid = pendingUserIdRef.current ?? localId("user")
         pendingUserIdRef.current = uid
@@ -273,25 +340,67 @@ export function usePushToTalk() {
       if (msg.type === "agent.status" && msg.text != null) {
         setLiveStatus(msg.text)
       }
+      if (msg.type === "agent.delta" && msg.text != null) {
+        setLiveStatus("")
+        const aid = pendingAssistantIdRef.current ?? localId("assistant")
+        pendingAssistantIdRef.current = aid
+        const delta = msg.text
+        setMessages((prev) => {
+          const idx = prev.findIndex((m) => m.id === aid)
+          if (idx >= 0) {
+            const copy = prev.slice()
+            const cur = copy[idx]!
+            copy[idx] = {
+              ...cur,
+              content: cur.content + delta,
+              pending: true,
+            }
+            return copy
+          }
+          return [
+            ...prev,
+            {
+              id: aid,
+              role: "assistant",
+              content: delta,
+              pending: true,
+            },
+          ]
+        })
+      }
+      if (msg.type === "agent.delta_clear") {
+        const aid = pendingAssistantIdRef.current
+        if (aid) {
+          setMessages((prev) => prev.filter((m) => m.id !== aid))
+          pendingAssistantIdRef.current = null
+        }
+      }
       if (msg.type === "agent.reply" && msg.text != null) {
         setLiveStatus("")
         const uid = pendingUserIdRef.current
         pendingUserIdRef.current = null
         setPendingTranscript("")
+        const aid = pendingAssistantIdRef.current ?? localId("assistant")
+        pendingAssistantIdRef.current = null
         setMessages((prev) => {
           const cleared = uid
             ? prev.map((m) =>
                 m.id === uid ? { ...m, pending: false } : m,
               )
             : prev
-          return [
-            ...cleared,
-            {
-              id: localId("assistant"),
-              role: "assistant",
-              content: msg.text!,
-            },
-          ]
+          const idx = cleared.findIndex((m) => m.id === aid)
+          const entry: ChatMessage = {
+            id: aid,
+            role: "assistant",
+            content: msg.text!,
+            pending: false,
+          }
+          if (idx >= 0) {
+            const copy = cleared.slice()
+            copy[idx] = entry
+            return copy
+          }
+          return [...cleared, entry]
         })
       }
       if (msg.type === "session" && msg.sessionId) {
@@ -305,17 +414,29 @@ export function usePushToTalk() {
       if (msg.type === "audio.end") {
         playbackRef.current.flush()
       }
+      if (msg.type === "audio.abort") {
+        void playbackRef.current.stop()
+      }
       if (msg.type === "cancelled") {
         void playbackRef.current.stop()
         setLiveStatus("")
         setPendingTranscript("")
         const uid = pendingUserIdRef.current
         pendingUserIdRef.current = null
-        if (uid) {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === uid ? { ...m, pending: false } : m)),
-          )
-        }
+        const aid = pendingAssistantIdRef.current
+        pendingAssistantIdRef.current = null
+        setMessages((prev) => {
+          let next = prev
+          if (uid) {
+            next = next.map((m) =>
+              m.id === uid ? { ...m, pending: false } : m,
+            )
+          }
+          if (aid) {
+            next = next.filter((m) => m.id !== aid)
+          }
+          return next
+        })
         setStatus("ready")
       }
       if (msg.type === "error") {
@@ -325,7 +446,7 @@ export function usePushToTalk() {
       }
     }
     wsRef.current = ws
-  }, [applySessionId, loadHistory])
+  }, [applySessionId, loadHistory, refreshSessions])
 
   const disconnect = useCallback(() => {
     void captureRef.current.discard()
@@ -344,12 +465,21 @@ export function usePushToTalk() {
     setPendingTranscript("")
     setLiveStatus("")
     pendingUserIdRef.current = null
+    pendingAssistantIdRef.current = null
+    micBytesSentRef.current = 0
     setError(null)
     ws.send(JSON.stringify({ type: "turn.start" }))
     setStatus("listening")
     try {
-      // Buffer locally — nothing is sent until release.
-      await captureRef.current.start()
+      // Stream pcm frames to the server while the button is held.
+      await captureRef.current.start((pcm) => {
+        const sock = wsRef.current
+        if (!holdingRef.current || !sock || sock.readyState !== WebSocket.OPEN) {
+          return
+        }
+        micBytesSentRef.current += pcm.byteLength
+        sock.send(pcm)
+      })
     } catch (e) {
       holdingRef.current = false
       setError(e instanceof Error ? e.message : "Mic failed")
@@ -361,9 +491,8 @@ export function usePushToTalk() {
     if (!holdingRef.current) return
     holdingRef.current = false
     const ws = wsRef.current
-    let pcm: ArrayBuffer
     try {
-      pcm = await captureRef.current.stop()
+      await captureRef.current.stop()
     } catch (e) {
       setError(e instanceof Error ? e.message : "Mic stop failed")
       setStatus("error")
@@ -371,12 +500,11 @@ export function usePushToTalk() {
     }
     if (!ws || ws.readyState !== WebSocket.OPEN) return
     // ~0.1s of 16 kHz pcm16 mono
-    if (pcm.byteLength < 3200) {
+    if (micBytesSentRef.current < 3200) {
       setError("Audio too short — hold and speak a bit longer")
       setStatus("ready")
       return
     }
-    ws.send(pcm)
     ws.send(JSON.stringify({ type: "turn.end", format: "pcm" }))
     setStatus("transcribing")
   }, [])
@@ -391,11 +519,20 @@ export function usePushToTalk() {
     setError(null)
     const uid = pendingUserIdRef.current
     pendingUserIdRef.current = null
-    if (uid) {
-      setMessages((prev) =>
-        prev.map((m) => (m.id === uid ? { ...m, pending: false } : m)),
-      )
-    }
+    const aid = pendingAssistantIdRef.current
+    pendingAssistantIdRef.current = null
+    setMessages((prev) => {
+      let next = prev
+      if (uid) {
+        next = next.map((m) =>
+          m.id === uid ? { ...m, pending: false } : m,
+        )
+      }
+      if (aid) {
+        next = next.filter((m) => m.id !== aid)
+      }
+      return next
+    })
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "turn.cancel" }))
     }

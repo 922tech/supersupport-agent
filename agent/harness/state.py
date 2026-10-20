@@ -27,6 +27,7 @@ class AgentState(TypedDict, total=False):
     middle_turns: str
     tail_turns: str
     datetime_line: str
+    was_compressed: bool
 
     # Working LLM / tool-loop transcript
     messages: Annotated[list, add_messages]
