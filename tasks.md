@@ -97,3 +97,35 @@
   - **Scope:** `judge.py`, `JUDGE_PROMPT` / `REVISE_PROMPT`, graph `_apply_judge`, `OPENROUTER_JUDGE_MODEL`.
   - **E2E Verification:** Stream shows Reviewing/Improving status; approved answers pass through; rejects get a revision.
 
+
+- [x] [TASK-019] **Context floors F0–F6 (prefix-friendly assembly)**
+  - **Goal:** Rebuild `to_llm_messages` so order is F0 system → F1 USER.md/AGENT.md → F3 start Human/AI → F4 compressed note → F5 middle+tail Human/AI → F6 LTM+datetime → roof `user_text`. History as real messages (not system text dumps). LTM/datetime stay late for prefix cache. Live ReAct / `ALL_TOOLS` unchanged.
+  - **Scope:** `agent/harness/context.py` (optionally pair→message helpers); Langfuse `record_turn_context` still logs modules.
+  - **E2E Verification:** Multi-turn session: logged LLM messages include start+middle as Human/AI before current user; LTM appears after history; tail-only bug gone.
+
+- [x] [TASK-020] **History: tool calls + full outputs; replay stubs with refs**
+  - **Goal:** Persist tool calls and full tool outputs in OpenSearch history. In-turn tool loop still sees full outputs. On later-turn context rebuild, inject tool calls + short output refs only (not full bodies). `search_session` can retrieve full prior tool outputs (query and/or `ref=`).
+  - **Scope:** `agent/harness/repos/history.py` (role/metadata for tool rows), `turn.py` / graph turn-end persistence from `messages`, `context.py` replay projection, `tools.search_session` (+ prompts if needed).
+  - **E2E Verification:** Turn with `retrieve_kb`: live loop unchanged; next turn prompt has stub ref not KB dump; `search_session` returns that tool output.
+
+- [x] [TASK-021] **Append-only checkpoint repo (latest per session)**
+  - **Goal:** Append a new checkpoint document each turn (no upsert/update). Fields: `session_id`, `turn_index`, `updated_at`, modules, `was_compressed`, optional last reply. Read path: filter by `session_id`, sort `updated_at`/`turn_index` desc, `size: 1`. Index ensured by app. Not LangGraph multi-checkpointer API — just multiversion rows + latest query.
+  - **Scope:** `agent/harness/repos/checkpoint.py`, `clients.py`, `config.py`, `agent/.env` (`OPENSEARCH_CHECKPOINT_INDEX`).
+  - **E2E Verification:** Two turns → two docs for same session; `get_latest(session_id)` returns the newer one.
+
+- [x] [TASK-022] **Checkpoint outbox worker (non-blocking)**
+  - **Goal:** After successful turn (same event/outbox style as LTM), enqueue checkpoint write; reply/TTS never wait on it. Best-effort load on next `ContextManager.build` (history still rebuilt from OpenSearch).
+  - **Scope:** checkpoint worker (mirror `ltm_worker.py`), `turn.py` enqueue, `context.py` optional load.
+  - **E2E Verification:** Turn latency unaffected; checkpoint appears shortly after turn; process restart still has last snapshot in OS.
+
+- [x] [TASK-023] **Smoke: floors + tool refs + checkpoint**
+  - **Goal:** End-to-end check of TASK-019–022 + TASK-024 together.
+  - **Scope:** manual/scripted harness turn(s) + OpenSearch inspection / Langfuse message list.
+  - **E2E Verification:** Floor order OK; tool stub+ref on replay; search hits tool output; checkpoint appended (latest readable); history+Langfuse flush not on hot path; no JIT changes.
+
+<!-- Deferred (not scheduled): JIT tool loader; LLM middle summarizer; provider cache-boundary markers -->
+
+- [x] [TASK-024] **Outbox history persist; non-blocking Langfuse**
+  - **Goal:** Stop blocking the turn return on OpenSearch history writes. Enqueue history persist (user/assistant + tool rows) on a background worker (same pattern as LTM/checkpoint); avoid request-thread `refresh=True`. Langfuse SDK already exports concurrently — remove per-turn `flush_langfuse()` await in `langfuse_turn` finally (keep optional shutdown flush). Live callback spans during the turn stay as-is.
+  - **Scope:** `turn.py`, history repo refresh policy, history outbox worker, `observability.py` (drop hot-path flush).
+  - **E2E Verification:** Turn returns before history index completes; history appears shortly after; Langfuse traces still show up without per-turn flush wait; worker failures do not fail the user reply.

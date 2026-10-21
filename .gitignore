@@ -1,1 +1,4 @@
 agent/bin/title_chunker
+brag-output
+sessions/
+*.db

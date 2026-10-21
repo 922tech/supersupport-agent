@@ -17,7 +17,7 @@ const buttonVariants = cva(
       size: {
         default: "h-10 px-4 py-2",
         lg: "h-14 px-8 text-base",
-        talk: "h-28 w-28 rounded-full text-base font-semibold shadow-lg shadow-sky-900/40",
+        talk: "h-20 w-20 rounded-full text-sm font-semibold shadow-lg shadow-sky-900/40",
       },
     },
     defaultVariants: {

@@ -129,20 +129,20 @@ export default function App() {
         <IntroCallsPanel />
       </aside>
 
-      <main className="mx-auto flex h-full min-h-0 w-full max-w-3xl flex-1 flex-col px-6 py-6">
-        <header className="mb-4 shrink-0">
-          <p className="text-sm tracking-wide text-[var(--color-muted)]">
+      <main className="mx-auto flex h-full min-h-0 w-full max-w-3xl flex-1 flex-col px-6 py-4">
+        <header className="mb-2 shrink-0">
+          <p className="text-xs tracking-wide text-[var(--color-muted)]">
             Voice support
           </p>
-          <h1 className="mt-1 text-3xl font-semibold tracking-tight">
+          <h1 className="mt-0.5 text-2xl font-semibold tracking-tight">
             SuperSupport
           </h1>
-          <p className="mt-1 text-sm text-[var(--color-muted)]">
+          <p className="mt-0.5 text-xs text-[var(--color-muted)]">
             Hold the button, speak, release — we transcribe and ask the agent.
           </p>
         </header>
 
-        <section className="mb-4 flex shrink-0 flex-col items-center gap-3 border-b border-white/10 pb-4">
+        <section className="mb-3 flex shrink-0 flex-col items-center gap-2 border-b border-white/10 pb-3">
           {!connected ? (
             <Button
               size="lg"
@@ -162,7 +162,7 @@ export default function App() {
             <>
               <div className="relative flex items-center justify-center">
                 {listening ? (
-                  <span className="mic-pulse absolute h-28 w-28 rounded-full bg-sky-400/25" />
+                  <span className="mic-pulse absolute h-20 w-20 rounded-full bg-sky-400/25" />
                 ) : null}
                 <Button
                   size="talk"
@@ -184,9 +184,9 @@ export default function App() {
                   onContextMenu={(e) => e.preventDefault()}
                 >
                   {waiting ? (
-                    <Loader2 className="h-7 w-7 animate-spin" />
+                    <Loader2 className="h-5 w-5 animate-spin" />
                   ) : (
-                    <Mic className={"h-7 w-7" + (listening ? " animate-pulse" : "")} />
+                    <Mic className={"h-5 w-5" + (listening ? " animate-pulse" : "")} />
                   )}
                   {listening ? "Listening" : waiting ? "Wait" : "Hold"}
                 </Button>
@@ -231,7 +231,7 @@ export default function App() {
           )}
         </section>
 
-        <section className="flex min-h-0 flex-1 flex-col rounded-2xl border border-white/10 bg-[var(--color-surface)]/80 p-5">
+        <section className="flex min-h-0 flex-1 flex-col rounded-2xl border border-white/10 bg-[var(--color-surface)]/80 p-4">
           <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
             <p className="text-xs uppercase tracking-wider text-[var(--color-muted)]">
               Chat
