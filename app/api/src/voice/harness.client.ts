@@ -44,7 +44,7 @@ export class HarnessClient {
 
   private baseUrl(): string {
     return (
-      this.config.get<string>("HARNESS_HTTP_URL") ?? "http://127.0.0.1:8000"
+      this.config.get<string>("HARNESS_HTTP_URL") ?? "http://127.0.0.1:8001"
     );
   }
 
@@ -65,6 +65,7 @@ export class HarnessClient {
     onAudioEnd?: HarnessAudioEndHandler,
     onAudioAbort?: HarnessAudioAbortHandler,
     userId?: string,
+    speak = true,
   ): Promise<HarnessTurnResult> {
     if (signal?.aborted) {
       throw new TurnCancelledError();
@@ -78,6 +79,7 @@ export class HarnessClient {
         session_id: sessionId || undefined,
         user_id: userId || undefined,
         interrupted: !!interrupted,
+        speak: !!speak,
       }),
       signal,
     });
@@ -207,6 +209,139 @@ export class HarnessClient {
         turnId: m.turn_id,
         createdAt: m.created_at,
       })),
+    };
+  }
+
+  async listTools(): Promise<{
+    tools: Array<{
+      type: "function";
+      name: string;
+      description: string;
+      parameters: Record<string, unknown>;
+    }>;
+  }> {
+    const res = await fetch(`${this.baseUrl()}/v1/tools`);
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(body.detail ?? `Harness tools list failed (${res.status})`);
+    }
+    return (await res.json()) as {
+      tools: Array<{
+        type: "function";
+        name: string;
+        description: string;
+        parameters: Record<string, unknown>;
+      }>;
+    };
+  }
+
+  async callTool(
+    name: string,
+    arguments_: Record<string, unknown>,
+    sessionId?: string,
+    userId?: string,
+  ): Promise<{ name: string; output: string }> {
+    const res = await fetch(`${this.baseUrl()}/v1/tools/call`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name,
+        arguments: arguments_ || {},
+        session_id: sessionId || undefined,
+        user_id: userId || undefined,
+      }),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { detail?: string };
+      throw new Error(body.detail ?? `Harness tool call failed (${res.status})`);
+    }
+    return (await res.json()) as { name: string; output: string };
+  }
+
+  /** Harness live WebRTC SDP exchange (OpenAI Realtime). */
+  async liveSession(
+    sdp: string,
+    sessionId?: string,
+    userId?: string,
+  ): Promise<string> {
+    const res = await fetch(`${this.baseUrl()}/v1/live/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sdp,
+        session_id: sessionId || undefined,
+        user_id: userId || undefined,
+      }),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      let detail = text;
+      try {
+        detail = (JSON.parse(text) as { error?: string; detail?: string }).error
+          || (JSON.parse(text) as { detail?: string }).detail
+          || text;
+      } catch { /* raw */ }
+      throw new Error(detail || `Harness live session failed (${res.status})`);
+    }
+    return text;
+  }
+
+  async liveToolCall(
+    name: string,
+    arguments_: Record<string, unknown>,
+    sessionId?: string,
+    userId?: string,
+  ): Promise<{ name: string; output: string }> {
+    const res = await fetch(`${this.baseUrl()}/v1/live/tools/call`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name,
+        arguments: arguments_ || {},
+        session_id: sessionId || undefined,
+        user_id: userId || undefined,
+      }),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
+      throw new Error(body.detail || body.error || `Harness live tool failed (${res.status})`);
+    }
+    return (await res.json()) as { name: string; output: string };
+  }
+
+  async liveTurnCommit(payload: {
+    sessionId: string;
+    userId?: string;
+    userText?: string;
+    assistantText?: string;
+    toolRows?: Array<{
+      name?: string;
+      call_id?: string;
+      content?: string;
+      output?: string;
+    }>;
+    interrupted?: boolean;
+  }): Promise<{ ok: boolean; committed: number; interrupted: boolean }> {
+    const res = await fetch(`${this.baseUrl()}/v1/live/turns/commit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: payload.sessionId,
+        user_id: payload.userId,
+        user_text: payload.userText,
+        assistant_text: payload.assistantText,
+        tool_rows: payload.toolRows,
+        interrupted: !!payload.interrupted,
+      }),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { detail?: string; error?: string };
+      throw new Error(body.detail || body.error || `Harness live commit failed (${res.status})`);
+    }
+    return (await res.json()) as {
+      ok: boolean;
+      committed: number;
+      interrupted: boolean;
     };
   }
 }

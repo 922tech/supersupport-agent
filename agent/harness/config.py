@@ -15,6 +15,9 @@ class Settings:
     openrouter_embedding_model: str
     openrouter_tts_model: str
     openrouter_tts_voice: str
+    openai_api_token: str
+    openai_realtime_model: str
+    openai_realtime_voice: str
     embedding_dims: int
     http_proxy: str
     opensearch_host: str
@@ -66,6 +69,12 @@ class Settings:
                 "OPENROUTER_TTS_MODEL", "google/gemini-2.5-flash-preview-tts"
             ),
             openrouter_tts_voice=os.getenv("OPENROUTER_TTS_VOICE", "Kore"),
+            openai_api_token=os.environ.get("OPENAI_API_TOKEN", "")
+            or os.environ.get("OPENAI_API_KEY", ""),
+            openai_realtime_model=os.getenv(
+                "OPENAI_REALTIME_MODEL", "gpt-realtime-2.1-mini"
+            ),
+            openai_realtime_voice=os.getenv("OPENAI_REALTIME_VOICE", "alloy"),
             embedding_dims=int(os.getenv("EMBEDDING_DIMS", "3072")),
             http_proxy=os.getenv("HTTP_PROXY", "http://127.0.0.1:1085"),
             opensearch_host=os.getenv("OPENSEARCH_HOST", "127.0.0.1"),

@@ -37,7 +37,7 @@ export function writeSessionIdToUrl(id: string, replace = true): void {
 
 const API_BASE =
   import.meta.env.VITE_VOICE_API_URL ??
-  `${location.protocol}//${location.hostname}:3002`
+  `${location.protocol}//${location.hostname}:3003`
 
 function toChatSession(row: {
   sessionId?: string

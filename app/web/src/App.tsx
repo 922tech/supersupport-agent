@@ -1,10 +1,14 @@
-import { useEffect, useRef } from "react"
-import { Loader2, Mic, Plus, Square, Trash2 } from "lucide-react"
+import { useEffect, useRef, useState } from "react"
+import { Loader2, Mic, Plus, Radio, Square, Trash2 } from "lucide-react"
 import { Button } from "./components/ui/button"
 import { usePushToTalk, type VoiceStatus } from "./voice/usePushToTalk"
+import { useLiveRealtime, type LiveStatus } from "./voice/useLiveRealtime"
+import { ensureAuthToken } from "./voice/authToken"
 import { IntroCallsPanel } from "./components/IntroCallsPanel"
 
-function statusLabel(status: VoiceStatus): string {
+type ChatMode = "ptt" | "live"
+
+function pttStatusLabel(status: VoiceStatus): string {
   switch (status) {
     case "connecting":
       return "Connecting…"
@@ -25,28 +29,47 @@ function statusLabel(status: VoiceStatus): string {
   }
 }
 
+function liveStatusLabel(status: LiveStatus, hint: string): string {
+  switch (status) {
+    case "connecting":
+      return "Connecting LiveKit…"
+    case "live":
+      return hint || "Live — speak anytime"
+    case "tool":
+      return hint || "Running tools…"
+    case "speaking":
+      return "Speaking…"
+    case "error":
+      return "Error"
+    default:
+      return "Idle"
+  }
+}
+
 export default function App() {
-  const {
-    status,
-    messages,
-    liveStatus,
-    error,
-    historyLoading,
-    sessionId,
-    sessions,
-    selectSession,
-    newSession,
-    deleteSession,
-    connect,
-    disconnect,
-    press,
-    release,
-    stop,
-    connected,
-    canStop,
-  } = usePushToTalk()
+  const [mode, setMode] = useState<ChatMode>("live")
+  const ptt = usePushToTalk()
+  const live = useLiveRealtime()
 
   const listRef = useRef<HTMLDivElement>(null)
+  const [draft, setDraft] = useState("")
+
+  const isLive = mode === "live"
+  const status = isLive ? live.status : ptt.status
+  const messages = isLive ? live.messages : ptt.messages
+  const liveStatus = isLive ? live.liveStatus : ptt.liveStatus
+  const error = isLive ? live.error : ptt.error
+  const historyLoading = isLive ? live.historyLoading : ptt.historyLoading
+  const sessionId = isLive ? live.sessionId : ptt.sessionId
+  const sessions = isLive ? live.sessions : ptt.sessions
+  const connected = isLive ? live.connected : ptt.connected
+  const connect = isLive ? live.connect : ptt.connect
+  const disconnect = isLive ? live.disconnect : ptt.disconnect
+  const selectSession = isLive ? live.selectSession : ptt.selectSession
+  const newSession = isLive ? live.newSession : ptt.newSession
+  const deleteSession = isLive ? live.deleteSession : ptt.deleteSession
+  const sendText = isLive ? live.sendText : ptt.sendText
+
   useEffect(() => {
     const el = listRef.current
     if (el) el.scrollTop = el.scrollHeight
@@ -54,19 +77,32 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && canStop) stop()
+      if (e.key === "Escape" && !isLive && ptt.canStop) ptt.stop()
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
-  }, [canStop, stop])
+  }, [isLive, ptt.canStop, ptt.stop])
 
-  const waiting =
-    status === "connecting" ||
-    status === "transcribing" ||
-    status === "thinking" ||
-    status === "speaking"
-  const listening = status === "listening"
-  const speaking = status === "speaking"
+  useEffect(() => {
+    ensureAuthToken()
+  }, [])
+
+  const switchMode = (next: ChatMode) => {
+    if (next === mode) return
+    disconnect()
+    setMode(next)
+  }
+
+  const waiting = isLive
+    ? status === "connecting" || status === "tool" || status === "speaking"
+    : status === "connecting" ||
+      status === "transcribing" ||
+      status === "thinking" ||
+      status === "speaking"
+  const listening = !isLive && ptt.status === "listening"
+  const speaking = isLive
+    ? live.status === "speaking"
+    : ptt.status === "speaking"
 
   return (
     <div className="flex h-full min-h-0">
@@ -138,15 +174,37 @@ export default function App() {
             SuperSupport
           </h1>
           <p className="mt-0.5 text-xs text-[var(--color-muted)]">
-            Hold the button, speak, release — we transcribe and ask the agent.
+            {isLive
+              ? "Live voice via LiveKit — agent tools + STT/LLM/TTS in the worker."
+              : "Hold to talk, or type a message — text replies stay text-only."}
           </p>
+          <div className="mt-2 flex gap-1">
+            <Button
+              variant={isLive ? "default" : "ghost"}
+              className="h-8 px-3 text-xs"
+              disabled={connected}
+              onClick={() => switchMode("live")}
+            >
+              <Radio className="h-3.5 w-3.5" />
+              Live
+            </Button>
+            <Button
+              variant={!isLive ? "default" : "ghost"}
+              className="h-8 px-3 text-xs"
+              disabled={connected}
+              onClick={() => switchMode("ptt")}
+            >
+              <Mic className="h-3.5 w-3.5" />
+              Push-to-talk
+            </Button>
+          </div>
         </header>
 
         <section className="mb-3 flex shrink-0 flex-col items-center gap-2 border-b border-white/10 pb-3">
           {!connected ? (
             <Button
               size="lg"
-              onClick={connect}
+              onClick={() => void connect()}
               disabled={status === "connecting"}
             >
               {status === "connecting" ? (
@@ -154,10 +212,34 @@ export default function App() {
                   <Loader2 className="h-4 w-4 animate-spin" />
                   Connecting…
                 </>
+              ) : isLive ? (
+                "Start live"
               ) : (
                 "Connect"
               )}
             </Button>
+          ) : isLive ? (
+            <>
+              <div className="relative flex items-center justify-center">
+                <span className="mic-pulse absolute h-20 w-20 rounded-full bg-emerald-400/20" />
+                <Button
+                  size="talk"
+                  variant="default"
+                  className="relative z-10 bg-emerald-400 text-slate-950"
+                  disabled
+                >
+                  <Radio className="h-5 w-5 animate-pulse" />
+                  Live
+                </Button>
+              </div>
+              <p className="flex items-center gap-2 text-sm normal-case tracking-normal text-emerald-300">
+                <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+                {liveStatusLabel(live.status, live.liveStatus)}
+              </p>
+              <Button variant="ghost" onClick={disconnect}>
+                End live
+              </Button>
+            </>
           ) : (
             <>
               <div className="relative flex items-center justify-center">
@@ -177,16 +259,20 @@ export default function App() {
                   }
                   onPointerDown={(e) => {
                     e.preventDefault()
-                    if (!waiting) void press()
+                    if (!waiting) void ptt.press()
                   }}
-                  onPointerUp={() => void release()}
-                  onPointerLeave={() => void release()}
+                  onPointerUp={() => void ptt.release()}
+                  onPointerLeave={() => void ptt.release()}
                   onContextMenu={(e) => e.preventDefault()}
                 >
                   {waiting ? (
                     <Loader2 className="h-5 w-5 animate-spin" />
                   ) : (
-                    <Mic className={"h-5 w-5" + (listening ? " animate-pulse" : "")} />
+                    <Mic
+                      className={
+                        "h-5 w-5" + (listening ? " animate-pulse" : "")
+                      }
+                    />
                   )}
                   {listening ? "Listening" : waiting ? "Wait" : "Hold"}
                 </Button>
@@ -199,23 +285,23 @@ export default function App() {
                 {listening ? (
                   <span className="inline-flex items-center gap-1.5 normal-case tracking-normal text-sky-300">
                     <span className="h-2 w-2 animate-pulse rounded-full bg-sky-400" />
-                    {statusLabel(status)}
+                    {pttStatusLabel(ptt.status)}
                   </span>
                 ) : speaking ? (
                   <span className="inline-flex items-center gap-1.5 normal-case tracking-normal text-emerald-300">
                     <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
-                    {statusLabel(status)}
+                    {pttStatusLabel(ptt.status)}
                   </span>
                 ) : (
-                  statusLabel(status)
+                  pttStatusLabel(ptt.status)
                 )}
               </p>
 
               <div className="flex items-center gap-2">
-                {canStop ? (
+                {ptt.canStop ? (
                   <Button
                     variant="secondary"
-                    onClick={stop}
+                    onClick={ptt.stop}
                     className="border-rose-400/30 text-rose-200 hover:bg-rose-400/10"
                     title="Stop agent"
                   >
@@ -249,7 +335,9 @@ export default function App() {
           >
             {messages.length === 0 && !historyLoading ? (
               <p className="text-sm text-[var(--color-muted)]">
-                No messages yet. Hold the mic to start.
+                {isLive
+                  ? "No messages yet. Start live and speak, or type below."
+                  : "No messages yet. Hold the mic or type below."}
               </p>
             ) : (
               messages.map((m) => (
@@ -258,12 +346,20 @@ export default function App() {
                   className={
                     m.role === "user"
                       ? "rounded-xl bg-sky-400/10 px-3 py-2 text-sm"
-                      : "rounded-xl bg-white/5 px-3 py-2 text-sm"
+                      : m.role === "status"
+                        ? "rounded-xl border border-dashed border-white/15 px-3 py-2 text-sm text-[var(--color-muted)]"
+                        : "rounded-xl bg-white/5 px-3 py-2 text-sm"
                   }
                 >
                   <p className="mb-1 text-[10px] uppercase tracking-wider text-[var(--color-muted)]">
-                    {m.role === "user" ? "You" : "Agent"}
-                    {m.pending ? " · sending" : ""}
+                    {m.role === "user"
+                      ? "You"
+                      : m.role === "status"
+                        ? "Tool"
+                        : "Agent"}
+                    {"pending" in m && (m as { pending?: boolean }).pending
+                      ? " · sending"
+                      : ""}
                   </p>
                   <p className="whitespace-pre-wrap text-[var(--color-foreground)]">
                     {m.content}
@@ -271,17 +367,18 @@ export default function App() {
                 </div>
               ))
             )}
-            {status === "transcribing" &&
-            !messages.some((m) => m.role === "user" && m.pending) ? (
+            {!isLive &&
+            ptt.status === "transcribing" &&
+            !messages.some((m) => m.role === "user" && "pending" in m && m.pending) ? (
               <p className="inline-flex items-center gap-2 text-sm text-[var(--color-muted)]">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 Transcribing…
               </p>
             ) : null}
-            {status === "thinking" ? (
+            {(isLive ? live.status === "tool" : ptt.status === "thinking") ? (
               <p className="inline-flex items-center gap-2 text-sm text-[var(--color-muted)]">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                {liveStatus || "Thinking…"}
+                {liveStatus || (isLive ? "Running tools…" : "Thinking…")}
               </p>
             ) : null}
             {speaking ? (
@@ -291,6 +388,40 @@ export default function App() {
               </p>
             ) : null}
           </div>
+          <form
+            className="composer mt-3 flex shrink-0 gap-2 border-t border-white/10 pt-3"
+            onSubmit={(e) => {
+              e.preventDefault()
+              const text = draft.trim()
+              if (!text || !connected || waiting) return
+              sendText(text)
+              setDraft("")
+            }}
+          >
+            <input
+              type="text"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              disabled={!connected || waiting}
+              placeholder={
+                connected
+                  ? waiting
+                    ? "Wait for the agent…"
+                    : "Type a message…"
+                  : isLive
+                    ? "Start live to chat…"
+                    : "Connect to chat…"
+              }
+              className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-sm text-[var(--color-foreground)] outline-none placeholder:text-[var(--color-muted)] focus:border-sky-400/40 disabled:opacity-50"
+            />
+            <Button
+              type="submit"
+              disabled={!connected || waiting || !draft.trim()}
+              className="shrink-0"
+            >
+              Send
+            </Button>
+          </form>
           {error ? (
             <p className="mt-3 shrink-0 text-sm text-[var(--color-danger)]">
               {error}
