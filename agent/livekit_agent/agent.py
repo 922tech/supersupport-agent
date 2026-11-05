@@ -35,9 +35,14 @@ from livekit.agents import (  # noqa: E402
 )
 from livekit.plugins import openai  # noqa: E402
 
-from harness.session import HarnessSession, get_harness_session  # noqa: E402
+from harness.session import (  # noqa: E402
+    HarnessSession,
+    get_harness_session,
+    normalize_mcp_servers,
+)
 from harness.tool_api import list_openai_tools  # noqa: E402
-from harness.turn_scope import make_turn_scope  # noqa: E402
+from harness.turn import _headers_from_encrypted  # noqa: E402
+from harness.turn_scope import make_turn_scope, normalize_mcp_tools  # noqa: E402
 
 logger = logging.getLogger("supersupport.livekit")
 
@@ -76,21 +81,20 @@ def _make_livekit_tools() -> list:
                 context: RunContext,
             ) -> str:
                 ud = _session_userdata(context.session)
-                sid = str(ud.get("session_id") or "")
-                uid = str(ud.get("user_id") or "")
-                mode = str(ud.get("approval_mode") or "")
                 trail = ud.setdefault("_tool_trail", [])
                 if not isinstance(trail, list):
                     trail = []
                     ud["_tool_trail"] = trail
                 args = raw_arguments if isinstance(raw_arguments, dict) else {}
                 try:
+                    scope = _turn_scope_from_userdata(ud)
                     out = get_harness_session().invoke_tool(
                         tool_name,
                         {k: v for k, v in args.items()},
-                        session_id=sid,
-                        user_id=uid,
-                        approval_mode=mode or None,
+                        session_id=scope.session_id,
+                        user_id=scope.user_id,
+                        approval_mode=scope.approval_mode,
+                        turn_scope=scope,
                     )
                 except Exception as exc:  # noqa: BLE001
                     out = json.dumps({"ok": False, "error": str(exc)})
@@ -130,24 +134,19 @@ class SuperSupportAgent(Agent):
         return str(ud.get("session_id") or ""), str(ud.get("user_id") or "")
 
     def _turn_scope(self):
-        sid, uid = self._ids()
-        ud = _session_userdata(self.session)
-        mode = str(ud.get("approval_mode") or "")
-        return make_turn_scope(
-            session_id=sid or "live",
-            user_id=uid,
-            approval_mode=mode or None,
-        )
+        return _turn_scope_from_userdata(_session_userdata(self.session))
 
     def _voice_instructions(self) -> str:
         """Same floors as /v1/turn, flattened for Realtime instructions."""
         try:
             scope = self._turn_scope()
+            ud = _session_userdata(self.session)
+            prompt = str(ud.get("system_prompt") or "").strip() or LIVE_INSTRUCTIONS
             return self._session.voice_instructions(
                 scope.session_id or "live",
                 self._turn_user or "",
                 user_id=scope.user_id,
-                system_prompt=LIVE_INSTRUCTIONS,
+                system_prompt=prompt,
                 include_roof=False,
             )
         except Exception:  # noqa: BLE001
@@ -201,6 +200,9 @@ class SuperSupportAgent(Agent):
         """Flush user-only history if the session ends mid-turn."""
         if self._turn_user and not self._committed_for_turn:
             self._commit_history("", interrupted=True)
+        ud = _session_userdata(self.session)
+        ud["mcp_headers"] = {}
+        ud["mcp_auth"] = False
 
     def _commit_history(self, assistant_text: str, *, interrupted: bool) -> None:
         if self._committed_for_turn and not interrupted:
@@ -223,51 +225,146 @@ class SuperSupportAgent(Agent):
         ud["_tool_trail"] = []
 
 
-def _parse_room_meta(ctx: JobContext) -> dict[str, Any]:
-    """session_id / user_id from room name + participant attributes / metadata."""
+def _json_object(raw: object) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("{"):
+            try:
+                data = json.loads(text)
+            except Exception:  # noqa: BLE001
+                return {}
+            if isinstance(data, dict):
+                return data
+    return {}
+
+
+def _merge_handshake(*sources: dict[str, Any]) -> dict[str, Any]:
+    """Later sources win (job dispatch overrides room/participant)."""
+    out: dict[str, Any] = {}
+    for src in sources:
+        for key, val in src.items():
+            if val is None:
+                continue
+            if isinstance(val, str) and not val.strip():
+                continue
+            out[key] = val
+    return out
+
+
+def _coerce_mapping(raw: object) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            data = json.loads(text)
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _turn_scope_from_userdata(ud: dict[str, Any]):
+    """Build TurnScope from call-lifetime worker userdata (no re-decrypt)."""
+    return make_turn_scope(
+        session_id=str(ud.get("session_id") or "") or "live",
+        user_id=str(ud.get("user_id") or ""),
+        approval_mode=str(ud.get("approval_mode") or "") or None,
+        mcp_tools=ud.get("mcp_tools"),
+        mcp_headers=dict(ud.get("mcp_headers") or {}),
+        mcp_servers=dict(ud.get("mcp_servers") or {}),
+    )
+
+
+def _handshake_userdata(ctx: JobContext) -> dict[str, Any]:
+    """Parse LiveKit handshake → worker userdata.
+
+    Expected job/room/participant JSON fields (sealed creds once per call):
+      session_id, user_id, approval_mode, system_prompt,
+      mcp_servers: {name: http(s) URL},
+      mcp_tools: {server: [tools]|\"all\"} | \"all\",
+      mcp_key_alias + mcp_credentials (X25519 sealed headers JSON)
+
+    Decrypted headers land in ``mcp_headers`` (RAM only). Ciphertext is not kept.
+    If ``session_id`` maps to a harness session, its servers/prompt fill gaps.
+    """
     room = ctx.room
-    sid = (room.name or "").strip()
-    uid = ""
-    mode = ""
+    participant_bits: dict[str, Any] = {}
     for p in room.remote_participants.values():
         attrs = getattr(p, "attributes", None) or {}
         if isinstance(attrs, dict):
-            uid = str(attrs.get("user_id") or attrs.get("userId") or uid)
-            mode = str(attrs.get("approval_mode") or attrs.get("approvalMode") or mode)
-            if attrs.get("session_id") or attrs.get("sessionId"):
-                sid = str(attrs.get("session_id") or attrs.get("sessionId"))
-        meta = getattr(p, "metadata", None) or ""
-        if meta and isinstance(meta, str) and meta.strip().startswith("{"):
-            try:
-                data = json.loads(meta)
-                sid = str(data.get("session_id") or sid)
-                uid = str(data.get("user_id") or uid)
-                mode = str(data.get("approval_mode") or mode)
-            except Exception:  # noqa: BLE001
-                pass
-        if uid:
+            participant_bits = _merge_handshake(participant_bits, dict(attrs))
+        participant_bits = _merge_handshake(
+            participant_bits, _json_object(getattr(p, "metadata", None) or "")
+        )
+        if participant_bits.get("user_id") or participant_bits.get("userId"):
             break
-    meta = getattr(room, "metadata", None) or ""
-    if meta and isinstance(meta, str) and meta.strip().startswith("{"):
-        try:
-            data = json.loads(meta)
-            sid = str(data.get("session_id") or sid)
-            uid = str(data.get("user_id") or uid)
-        except Exception:  # noqa: BLE001
-            pass
-    # Job metadata from agent dispatch
-    job_meta = getattr(getattr(ctx, "job", None), "metadata", None) or ""
-    if job_meta and isinstance(job_meta, str) and job_meta.strip().startswith("{"):
-        try:
-            data = json.loads(job_meta)
-            sid = str(data.get("session_id") or sid)
-            uid = str(data.get("user_id") or uid)
-        except Exception:  # noqa: BLE001
-            pass
+
+    room_bits = _json_object(getattr(room, "metadata", None) or "")
+    job_bits = _json_object(getattr(getattr(ctx, "job", None), "metadata", None) or "")
+    raw = _merge_handshake(participant_bits, room_bits, job_bits)
+
+    sid = str(
+        raw.get("session_id")
+        or raw.get("sessionId")
+        or (room.name or "")
+        or ""
+    ).strip()
+    uid = str(raw.get("user_id") or raw.get("userId") or "").strip()
+    mode = str(raw.get("approval_mode") or raw.get("approvalMode") or "").strip()
+    prompt = str(raw.get("system_prompt") or raw.get("systemPrompt") or "").strip()
+
+    servers_raw = _coerce_mapping(raw.get("mcp_servers") or raw.get("mcpServers"))
+    tools_raw = raw.get("mcp_tools") if "mcp_tools" in raw else raw.get("mcpTools")
+    if isinstance(tools_raw, str) and tools_raw.strip().startswith("{"):
+        tools_raw = _coerce_mapping(tools_raw)
+
+    try:
+        mcp_servers = normalize_mcp_servers(servers_raw)
+    except ValueError:
+        logger.exception("invalid mcp_servers in LiveKit handshake")
+        mcp_servers = {}
+
+    try:
+        mcp_tools = normalize_mcp_tools(tools_raw)
+    except ValueError:
+        logger.exception("invalid mcp_tools in LiveKit handshake")
+        mcp_tools = normalize_mcp_tools(None)
+
+    alias = str(raw.get("mcp_key_alias") or raw.get("mcpKeyAlias") or "").strip() or None
+    creds = str(raw.get("mcp_credentials") or raw.get("mcpCredentials") or "").strip() or None
+    try:
+        mcp_headers = _headers_from_encrypted(alias, creds)
+    except Exception:  # noqa: BLE001
+        logger.exception("mcp credential decrypt failed for livekit session=%s", sid)
+        raise
+
+    # Session bootstrap fills servers + F0 when Nest created /v1/sessions first.
+    hs = get_harness_session()
+    if sid:
+        cfg = hs.get_session_config(sid)
+        if cfg is not None:
+            if not mcp_servers:
+                mcp_servers = dict(cfg.mcp_servers)
+            if not prompt:
+                prompt = (cfg.system_prompt or "").strip()
+
     return {
         "session_id": sid,
         "user_id": uid,
         "approval_mode": mode,
+        "system_prompt": prompt,
+        "mcp_servers": mcp_servers,
+        "mcp_tools": {k: list(v) for k, v in mcp_tools.items()},
+        "mcp_headers": mcp_headers,
+        "mcp_auth": bool(mcp_headers),
         "_tool_trail": [],
     }
 
@@ -278,12 +375,14 @@ server = AgentServer()
 @server.rtc_session(agent_name=AGENT_NAME)
 async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
-    userdata = _parse_room_meta(ctx)
+    userdata = _handshake_userdata(ctx)
     logger.info(
-        "livekit session start room=%s session_id=%s user_id=%s",
+        "livekit session start room=%s session_id=%s user_id=%s mcp_servers=%s mcp_auth=%s",
         ctx.room.name,
         userdata.get("session_id"),
         userdata.get("user_id"),
+        sorted((userdata.get("mcp_servers") or {}).keys()),
+        bool(userdata.get("mcp_auth")),
     )
 
     # True live path: OpenAI Realtime S2S (tools still on the Agent).

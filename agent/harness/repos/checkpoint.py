@@ -88,6 +88,7 @@ class OpenSearchCheckpointRepository(CheckpointRepository):
                     "confirmation_id": {"type": "keyword"},
                     "approval_mode": {"type": "keyword"},
                     "pending": {"type": "object", "enabled": True},
+                    "mcp_tools": {"type": "object", "enabled": True},
                     "messages_json": {"type": "text", "index": False},
                     "user_id": {"type": "keyword"},
                 }

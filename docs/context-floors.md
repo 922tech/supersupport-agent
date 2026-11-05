@@ -30,3 +30,16 @@ Langfuse `start_turns` / `middle_turns` / `tail_turns` strings are **budget + de
 
 - `was_compressed` on `AgentState` and append-only OpenSearch checkpoints (for future JIT gating).
 - History / checkpoint / LTM writes are **outboxed** after a successful turn (non-blocking).
+
+## Voice / LiveKit
+
+Live voice uses the **same** floor list: `ContextManager.to_voice_instructions` calls `build` → `to_llm_messages`, then flattens `BaseMessage`s to a string for Realtime `instructions`. The current user utterance stays in LiveKit chat context (roof omitted by default).
+
+## AgentState (single schema)
+
+Floors are **`ContextFloors`**; graph state is **`AgentState(ContextFloors)`**. OpenSearch docs are `checkpoint_doc(AgentState)`. `CONTEXT_FLOOR_KEYS` is derived from `ContextFloors` annotations.
+
+- Floors F0–F6 are fields on that type (`CONTEXT_FLOOR_KEYS` / `floors_of`).
+- Durable docs are built only via `checkpoint_doc` (not a parallel key list).
+- Runtime-only: `messages`, `paused`. Durable resume trail: `messages_json`.
+- Ephemeral agent **scratchpad** (todos/plans cleared each turn) is **deferred** — not `AGENT.md`, not `AgentState` rename.

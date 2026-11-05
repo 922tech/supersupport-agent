@@ -9,6 +9,7 @@ from typing import Any
 
 from langchain_core.messages import ToolMessage, messages_from_dict
 
+from harness.cipher import decrypt_mcp_credentials
 from harness.config import get_settings
 from harness.enums import ApprovalMode, CheckpointStatus
 from harness.graph import SupportAgentGraph
@@ -29,6 +30,21 @@ from harness.session import HarnessSession, get_harness_session
 from harness.turn_scope import bind_turn_scope, make_turn_scope
 
 logger = logging.getLogger(__name__)
+
+
+def _headers_from_encrypted(
+    mcp_key_alias: str | None,
+    mcp_credentials: str | None,
+) -> dict[str, str]:
+    alias = (mcp_key_alias or "").strip()
+    creds = (mcp_credentials or "").strip()
+    if not alias and not creds:
+        return {}
+    if not alias or not creds:
+        raise ValueError(
+            "mcp_key_alias and mcp_credentials must be sent together"
+        )
+    return decrypt_mcp_credentials(alias, creds)
 
 
 @dataclass
@@ -86,6 +102,9 @@ class TurnService:
         user_id: str | None = None,
         approval_mode: ApprovalMode | str | None = None,
         locale: str | None = None,
+        mcp_tools: dict[str, list[str] | str] | str | None = None,
+        mcp_key_alias: str | None = None,
+        mcp_credentials: str | None = None,
         interrupted: bool = False,
         speak: bool = True,
         on_status=None,
@@ -110,6 +129,11 @@ class TurnService:
             user_id=user_id or "",
             approval_mode=approval_mode,
             locale=locale,
+            mcp_tools=mcp_tools,
+            mcp_headers=_headers_from_encrypted(
+                mcp_key_alias, mcp_credentials
+            ),
+            mcp_servers=self._session.get_mcp_servers(sid),
         )
         status_token = status_emitter.set(on_status)
         tok_token = token_emitter.set(on_token)
@@ -127,6 +151,11 @@ class TurnService:
                 reply, turn_out = self._graph.run(
                     sid, user_text, user_id=scope.user_id
                 )
+                turn_out = {
+                    **turn_out,
+                    "mcp_tools": {k: list(v) for k, v in scope.mcp_tools.items()},
+                    "mcp_auth": bool(scope.mcp_headers),
+                }
                 if turn_out.get("status") == CheckpointStatus.AWAITING_CONFIRMATION:
                     pending = PendingConfirmation.from_dict(
                         turn_out.get("pending") or {}
@@ -191,6 +220,8 @@ class TurnService:
         *,
         decision: str,
         reject_reason: str | None = None,
+        mcp_key_alias: str | None = None,
+        mcp_credentials: str | None = None,
         speak: bool = True,
         on_status=None,
         on_token=None,
@@ -217,6 +248,11 @@ class TurnService:
             user_id=user_id,
             approval_mode=approval_mode,
             locale=str(base.get("locale") or "") or None,
+            mcp_tools=base.get("mcp_tools"),
+            mcp_headers=_headers_from_encrypted(
+                mcp_key_alias, mcp_credentials
+            ),
+            mcp_servers=self._session.get_mcp_servers(sid),
         )
 
         status_token = status_emitter.set(on_status)
@@ -231,6 +267,11 @@ class TurnService:
             with bind_turn_scope(scope):
                 dec = (decision or "").strip().lower()
                 if dec == "approve":
+                    if bool(base.get("mcp_auth")) and not scope.mcp_headers:
+                        raise ValueError(
+                            "mcp_key_alias and mcp_credentials must be "
+                            "re-sent to resume this confirmation"
+                        )
                     try:
                         tool_out = get_mcp_client().call_tool(
                             pending.server,
@@ -269,6 +310,11 @@ class TurnService:
                     messages=messages,
                     tool_message=tool_message,
                 )
+                turn_out = {
+                    **turn_out,
+                    "mcp_tools": {k: list(v) for k, v in scope.mcp_tools.items()},
+                    "mcp_auth": bool(scope.mcp_headers),
+                }
                 if turn_out.get("status") == CheckpointStatus.AWAITING_CONFIRMATION:
                     # Nested confirmation — begin a new pause.
                     nested = PendingConfirmation.from_dict(
@@ -337,6 +383,9 @@ def handle_turn(
     user_id: str | None = None,
     approval_mode: ApprovalMode | str | None = None,
     locale: str | None = None,
+    mcp_tools: dict[str, list[str] | str] | str | None = None,
+    mcp_key_alias: str | None = None,
+    mcp_credentials: str | None = None,
     interrupted: bool = False,
     speak: bool = True,
     on_status=None,
@@ -354,6 +403,9 @@ def handle_turn(
         user_id=user_id,
         approval_mode=approval_mode,
         locale=locale,
+        mcp_tools=mcp_tools,
+        mcp_key_alias=mcp_key_alias,
+        mcp_credentials=mcp_credentials,
         interrupted=interrupted,
         speak=speak,
         on_status=on_status,

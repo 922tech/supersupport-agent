@@ -8,6 +8,9 @@
 | [context-floors.md](./context-floors.md) | Prefix-cache-friendly F0–F6 assembly |
 | [voice-streaming.md](./voice-streaming.md) | Panel ↔ Nest ↔ harness audio/text streams |
 | [mcp-intro-calls.md](./mcp-intro-calls.md) | Intro-call MCP server + meta-tools |
+| [hitl-mcp-confirmations.md](./hitl-mcp-confirmations.md) | MCP write confirm / resume |
+| [plan-attachments-memory-os.md](./plan-attachments-memory-os.md) | Attachments + OS memory / no local data (plan) |
+| [livekit-agents-design.md](./livekit-agents-design.md) | LiveKit V2V worker + handshake |
 
 Related: `tasks.md`, `agent/harness/README.md`, root `README.md`.
 

@@ -12,6 +12,20 @@ Event source for live context/history/LTM: **LiveKit agent hooks/events** (not N
 
 ---
 
+## MCP handshake → worker userdata
+
+Job / room / participant metadata (JSON) may include:
+
+| Field | Role |
+|-------|------|
+| `session_id` / `user_id` / `approval_mode` | Turn identity + HITL mode |
+| `system_prompt` | F0 override (else session config) |
+| `mcp_servers` | `{name: http(s) URL}` (else session config) |
+| `mcp_tools` | Call-lifetime allowlist (`"all"` \| `{server: …}`) |
+| `mcp_key_alias` + `mcp_credentials` | X25519 sealed headers — **decrypt once** into `userdata["mcp_headers"]` |
+
+Ciphertext is not retained. Tool calls build `TurnScope` from userdata (no per-utterance decrypt). Headers cleared on session close. See [harness-class-diagram.md](./harness-class-diagram.md).
+
 ## System diagram
 
 ```mermaid

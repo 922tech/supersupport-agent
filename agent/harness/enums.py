@@ -10,6 +10,10 @@ class ApprovalMode(StrEnum):
     AUTO = "auto"
 
 
+# Sentinel in TurnRequest.mcp_tools / TurnScope — allow every MCP tool name.
+MCP_TOOLS_ALL = "all"
+
+
 class CheckpointStatus(StrEnum):
     """Durable turn / checkpoint lifecycle (OpenSearch + TurnResult)."""
 

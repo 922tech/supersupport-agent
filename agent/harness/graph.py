@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from langchain_core.messages import (
@@ -126,7 +127,18 @@ class SupportAgentGraph:
             if tool is None:
                 tool_messages.append(
                     ToolMessage(
-                        content=f'{{"ok": false, "error": "UNKNOWN_TOOL", "name": "{name}"}}',
+                        content=json.dumps(
+                            {
+                                "ok": False,
+                                "error": "TOOL_NOT_AVAILABLE_THIS_TURN",
+                                "retry": False,
+                                "tool": name,
+                                "message": (
+                                    "Tool not available in current turn; "
+                                    "do not retry it."
+                                ),
+                            }
+                        ),
                         tool_call_id=call_id or "unknown",
                         name=name or None,
                     )

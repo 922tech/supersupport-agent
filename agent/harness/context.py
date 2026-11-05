@@ -20,6 +20,19 @@ from harness.repos.memory import SessionMemoryRepository
 from harness.state import AgentState, ContextFloors
 from harness.token_budget import TokenBudget
 
+def _with_mcp_servers_block(prompt: str, servers: dict[str, str] | None) -> str:
+    """Append stable MCP server names to F0 (URLs stay out of the prompt)."""
+    names = sorted({str(k).strip() for k in dict(servers or {}) if str(k).strip()})
+    base = (prompt or "").rstrip()
+    if not names:
+        return base
+    lines = ["", "MCP servers (do not invent server names):"]
+    lines.extend(f"- {name}" for name in names)
+    lines.append(
+        "Call list_mcp_tools(server) then call_mcp_tool(server, tool_name, arguments_json)."
+    )
+    return base + chr(10) + chr(10).join(lines)
+
 
 class ContextManager:
     """Owns session context: load modules into AgentState, budget, build LLM messages.
@@ -38,12 +51,14 @@ class ContextManager:
         settings: Settings | None = None,
         checkpoint_repo: Any | None = None,
         system_prompt: str | None = None,
+        session_loader: Any | None = None,
     ) -> None:
         self._history = history
         self._memory = memory
         self._ltm = ltm
         self._settings = settings or get_settings()
         self._checkpoint = checkpoint_repo
+        self._session_loader = session_loader
         self._system_prompt = SYSTEM_PROMPT if system_prompt is None else system_prompt
         # Structured groups for the last build (not put on LangGraph state).
         self._groups: dict[
@@ -96,7 +111,17 @@ class ContextManager:
         agent_raw = f_agent.result()
         ltm_raw = f_ltm.result()
 
-        prompt = self._system_prompt if system_prompt is None else system_prompt
+        cfg = self._session_loader(session_id) if self._session_loader else None
+        prompt = (
+            system_prompt
+            if system_prompt is not None
+            else (
+                (cfg.system_prompt if cfg and cfg.system_prompt else None)
+                or self._system_prompt
+            )
+        )
+        servers = dict(cfg.mcp_servers) if cfg else {}
+        prompt = _with_mcp_servers_block(prompt, servers)
         system = tb.truncate_to(prompt, s.budget_system)
         user_md = tb.truncate_to(user_raw, s.budget_user_md)
         agent_md = tb.truncate_to(agent_raw, s.budget_agent_md)

@@ -1,182 +1,180 @@
 # Agent harness — class diagram
 
-Main types in `agent/harness` and how they collaborate on a turn.
+Main types in `agent/harness` / `agent/api` / `agent/livekit_agent` and how they collaborate on a turn.
 
 ```mermaid
 classDiagram
     direction TB
 
     class TurnService {
-        -HistoryRepository _history
-        -LongTermMemoryRepository _ltm
-        -CheckpointRepository _checkpoint
+        -HarnessSession _session
         -SupportAgentGraph _graph
-        -LtmUpdateWorker _ltm_worker
-        -HistoryPersistWorker _history_worker
-        -CheckpointPersistWorker _checkpoint_worker
         +ensure_ready()
-        +list_history(session_id) list
-        +handle(text, session_id, user_id, ...) tuple
+        +handle(text, session_id, mcp_tools, mcp_credentials, ...) TurnResult
+        +resume(session_id, confirmation_id, mcp_credentials, ...) TurnResult
+    }
+
+    class HarnessSession {
+        +HistoryRepository history
+        +CheckpointRepository checkpoint
+        +SessionMemoryRepository memory
+        +LongTermMemoryRepository ltm
+        +create_session(system_prompt, mcp_servers) SessionConfig
+        +get_mcp_servers(session_id) dict
+        +begin_confirmation(...) str
+        +commit_turn(...)
+        +invoke_tool(name, args, turn_scope)
+    }
+
+    class SessionConfig {
+        +str session_id
+        +str system_prompt
+        +dict mcp_servers
+    }
+
+    class TurnScope {
+        <<frozen>>
+        +str session_id
+        +str user_id
+        +ApprovalMode approval_mode
+        +dict mcp_tools
+        +dict mcp_headers
+        +dict mcp_servers
+        +allows_mcp_tool(server, tool) bool
+    }
+
+    class McpClient {
+        +resolve(server) str
+        +list_tools(server) list
+        +call_tool(server, tool, args) str
+        +classify_tool(server, tool) ToolCategory
+    }
+
+    class Cipher {
+        <<abstract>>
+        +encrypt(bytes)* bytes
+        +decrypt(bytes)* bytes
+    }
+
+    class X25519SealedBoxCipher {
+        +from_alias(alias) X25519SealedBoxCipher
+        +encrypt_json(headers) str
+        +decrypt_json(b64) dict
     }
 
     class SupportAgentGraph {
         -ContextManager _context
-        -OpenRouterChatFactory _llm_factory
-        -list _tools
-        +ensure_ready()
         +run(session_id, user_text) tuple
+        +continue_after_tool_result(...) tuple
     }
 
     class ContextManager {
-        -HistoryRepository _history
-        -SessionMemoryRepository _memory
-        -LongTermMemoryRepository _ltm
-        -CheckpointRepository _checkpoint
         +build(session_id, user_text) dict
         +to_llm_messages(state) list
+        +to_voice_instructions(...) str
     }
 
     class AgentState {
         <<TypedDict>>
-        +str session_id
-        +str user_text
-        +str reply
-        +str system
-        +str user_md
-        +str agent_md
-        +str ltm
-        +str start_turns
-        +str compressed
-        +str middle_turns
-        +str tail_turns
-        +str datetime_line
-        +bool was_compressed
-        +list messages
+        +floors F0..F6
+        +dict mcp_tools
+        +bool mcp_auth
+        +str status
+        +dict pending
+        +str messages_json
     }
 
-    class OpenRouterChatFactory {
-        +create(tools) ChatOpenAI
-        +create_judge() ChatOpenAI
-    }
-
-    class HistoryRepository {
-        <<abstract>>
-        +append(...)* HistoryMessage
-        +list_session()* list
-        +search_session()* list
-        +get_by_id()* HistoryMessage
-    }
-
-    class OpenSearchHistoryRepository
-    class HistoryMessage {
-        <<dataclass>>
-        +str role
-        +str content
-        +str turn_id
-        +str tool_name
-        +str tool_call_id
-        +str tool_calls_json
-    }
-
-    class CheckpointRepository {
-        <<abstract>>
-        +append(session_id, snapshot)* str
-        +get_latest(session_id)* dict
-    }
-
-    class OpenSearchCheckpointRepository
-
-    class SessionMemoryRepository {
-        <<abstract>>
-    }
-    class FileSessionMemoryRepository
-
-    class LongTermMemoryRepository {
-        <<abstract>>
-        +fetch(session_id, query, user_id)* str
-        +remember(session_id, messages, user_id)*
-    }
-    class Mem0LongTermMemoryRepository
-
-    class LtmUpdateWorker
     class HistoryPersistWorker
     class CheckpointPersistWorker
+    class LtmUpdateWorker
 
-    class LiveTtsBridge {
-        +feed(delta)
-        +flush()
-        +cancel()
-    }
-
+    TurnService --> HarnessSession
     TurnService --> SupportAgentGraph
-    TurnService --> HistoryPersistWorker
-    TurnService --> CheckpointPersistWorker
-    TurnService --> LtmUpdateWorker
-    HistoryPersistWorker --> HistoryRepository
-    CheckpointPersistWorker --> CheckpointRepository
-    LtmUpdateWorker --> LongTermMemoryRepository
-
+    TurnService ..> TurnScope : bind_turn_scope
+    TurnService ..> X25519SealedBoxCipher : decrypt per turn/resume
+    HarnessSession --> SessionConfig : disk config.json
+    HarnessSession --> HistoryPersistWorker
+    HarnessSession --> CheckpointPersistWorker
+    HarnessSession --> LtmUpdateWorker
     SupportAgentGraph --> ContextManager
-    SupportAgentGraph --> OpenRouterChatFactory
-    SupportAgentGraph --> LiveTtsBridge
     SupportAgentGraph ..> AgentState
-
-    ContextManager --> HistoryRepository
-    ContextManager --> SessionMemoryRepository
-    ContextManager --> LongTermMemoryRepository
-    ContextManager --> CheckpointRepository
-
-    OpenSearchHistoryRepository --|> HistoryRepository
-    OpenSearchCheckpointRepository --|> CheckpointRepository
-    FileSessionMemoryRepository --|> SessionMemoryRepository
-    Mem0LongTermMemoryRepository --|> LongTermMemoryRepository
+    McpClient ..> TurnScope : servers + headers
+    X25519SealedBoxCipher --|> Cipher
 ```
 
-## Collaboration (one turn)
+## Collaboration (text turn + HITL)
 
 ```mermaid
 sequenceDiagram
-    participant Nest as Nest WS
+    participant Nest as Nest / Client
+    participant API as FastAPI
     participant TS as TurnService
+    participant Scope as TurnScope
     participant G as SupportAgentGraph
-    participant CM as ContextManager
-    participant H as HistoryRepo
-    participant MCP as Nest MCP
-    participant HW as HistoryWorker
-    participant CW as CheckpointWorker
-    participant LW as LtmWorker
+    participant MCP as McpClient
+    participant CP as Checkpoint
 
-    Nest->>TS: handle(text, session_id, user_id)
+    Nest->>API: POST /v1/sessions {system_prompt, mcp_servers}
+    Note over API: Persist SessionConfig (no secrets)
+
+    Nest->>API: POST /v1/turn/stream {text, mcp_tools, mcp_key_alias, mcp_credentials}
+    API->>TS: handle(...)
+    TS->>TS: decrypt sealed creds → headers (RAM)
+    TS->>Scope: bind servers + tools + headers
     TS->>G: run(session_id, user_text)
-    G->>CM: build once (F0–F6)
-    CM->>H: list_session
-    Note over CM: LTM fetch uses Nest user_id
-    loop agent ↔ tools
-        G->>G: stream LLM + TTS
-        opt MCP
-            G->>MCP: list_mcp_tools / call_mcp_tool
-        end
+    alt read tool or approval_mode=auto
+        G->>MCP: call_tool
+        G-->>TS: reply complete
+        TS->>CP: enqueue complete (mcp_tools, mcp_auth only)
+    else write/destructive under confirm
+        G-->>TS: awaiting_confirmation
+        TS->>CP: sync append pause (no headers/creds)
+        TS-->>Nest: confirmation_required + paused
+        Nest->>API: POST /v1/turn/resume {decision, mcp_credentials}
+        Note over TS: Re-decrypt creds; tools from checkpoint; servers from session
+        TS->>MCP: call_tool (on approve)
+        TS->>G: continue_after_tool_result
+        TS-->>Nest: final
     end
-    G-->>TS: reply, state
-    TS->>HW: enqueue history rows (user/tools/assistant)
-    TS->>CW: enqueue checkpoint append
-    TS->>LW: enqueue mem0 remember(user_id)
-    TS-->>Nest: reply (+ already streamed audio)
+```
+
+## LiveKit V2V handshake
+
+```mermaid
+sequenceDiagram
+    participant Nest as Nest
+    participant LK as LiveKit Room
+    participant W as livekit_agent
+    participant UD as AgentSession.userdata
+    participant Scope as TurnScope
+
+    Nest->>LK: dispatch job metadata JSON
+    Note over Nest,LK: session_id, mcp_servers?, mcp_tools,<br/>mcp_key_alias, mcp_credentials (sealed)
+    LK->>W: entrypoint connect
+    W->>W: decrypt creds once
+    W->>UD: mcp_servers, mcp_tools, mcp_headers, system_prompt
+    Note over UD: Ciphertext discarded; headers RAM-only for call lifetime
+    loop each tool call / user turn
+        W->>Scope: from userdata (no re-decrypt)
+        W->>W: invoke_tool(turn_scope)
+    end
+    W->>UD: clear mcp_headers on session close
 ```
 
 ## Storage backends
 
 | Concern | Abstraction | Default | Backend |
 |---------|-------------|---------|---------|
-| Turn history | `HistoryRepository` | OpenSearch | `supersupport_history` (tool fields + refs) |
-| Checkpoints | `CheckpointRepository` | OpenSearch | `supersupport_checkpoints` (append-only) |
-| Session notes | `SessionMemoryRepository` | Files | `USER.md` per `user_id`, `AGENT.md` per session |
-| Long-term memory | `LongTermMemoryRepository` | mem0 | OpenSearch vectors + local SQLite **history log only** |
-| Intro calls | Nest Prisma | Postgres | `intro_calls` (REST + MCP) |
-| Chat / TTS / STT | — | OpenRouter | Models from env |
+| Session bootstrap | `SessionConfig` | Files | `sessions/{id}/config.json` (prompt + MCP URLs) |
+| Turn history | `HistoryRepository` | OpenSearch | `supersupport_history` |
+| Checkpoints | `CheckpointRepository` | OpenSearch | `supersupport_checkpoints` (append-only; **no MCP secrets**) |
+| Session notes | `SessionMemoryRepository` | Files | `USER.md` / `AGENT.md` |
+| Long-term memory | `LongTermMemoryRepository` | mem0 | OpenSearch vectors + SQLite history log |
+| MCP credentials | X25519 sealed box | Keyring PEM | `MCP_KEYS_DIR/{alias}.pem` — decrypt per HTTP turn; once into LiveKit userdata |
+| Intro calls | Nest Prisma | Postgres | via MCP Streamable HTTP |
+| Chat / TTS / STT | — | OpenRouter / OpenAI Realtime | Models from env |
 
 ## Observability
 
-- One Langfuse trace per turn (`langfuse_turn`).
-- Callbacks flush **async after each LLM/tool event** so the UI updates mid-turn; console logs `[langfuse] llm_*` / `tool_*`.
-- See [context-floors.md](./context-floors.md), [voice-streaming.md](./voice-streaming.md), [mcp-intro-calls.md](./mcp-intro-calls.md).
+- One Langfuse trace per text turn (`langfuse_turn`).
+- See [context-floors.md](./context-floors.md), [voice-streaming.md](./voice-streaming.md), [hitl-mcp-confirmations.md](./hitl-mcp-confirmations.md), [livekit-agents-design.md](./livekit-agents-design.md).

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+from urllib.parse import urlparse
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
@@ -16,7 +20,7 @@ from harness.clients import (
     get_memory_repo,
 )
 from harness.config import get_settings
-from harness.enums import ApprovalMode, CheckpointStatus
+from harness.enums import MCP_TOOLS_ALL, ApprovalMode, CheckpointStatus
 from harness.state import (
     AgentState,
     checkpoint_doc,
@@ -32,6 +36,62 @@ from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
 
 logger = logging.getLogger(__name__)
+
+
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,128}$")
+
+
+def normalize_session_id(session_id: str) -> str:
+    sid = (session_id or "").strip()
+    if not sid or not _SESSION_ID_RE.match(sid):
+        raise ValueError("invalid session_id")
+    return sid
+
+
+def normalize_mcp_servers(raw: Mapping[str, Any] | None) -> dict[str, str]:
+    """name → http(s) URL. Empty dict allowed (no MCP this session)."""
+    if not raw:
+        return {}
+    out: dict[str, str] = {}
+    for key, val in dict(raw).items():
+        name = str(key).strip()
+        url = str(val or "").strip().rstrip("/")
+        if not name or not url:
+            continue
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"mcp_servers[{name!r}] must be an http(s) URL")
+        out[name] = url
+    return out
+
+
+@dataclass
+class SessionConfig:
+    """Durable session bootstrap (F0 + MCP endpoints). Credentials are per-call."""
+
+    session_id: str
+    system_prompt: str = ""
+    mcp_servers: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "system_prompt": self.system_prompt,
+            "mcp_servers": dict(self.mcp_servers),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SessionConfig:
+        sid = normalize_session_id(str(data.get("session_id") or ""))
+        servers_raw = data.get("mcp_servers")
+        return cls(
+            session_id=sid,
+            system_prompt=str(data.get("system_prompt") or ""),
+            mcp_servers=normalize_mcp_servers(
+                servers_raw if isinstance(servers_raw, dict) else {}
+            ),
+        )
+
 
 
 class HarnessSession:
@@ -64,6 +124,7 @@ class HarnessSession:
             self.ltm,
             checkpoint_repo=self.checkpoint,
             system_prompt=system_prompt,
+            session_loader=self.get_session_config,
         )
 
     def ensure_ready(self) -> None:
@@ -210,6 +271,12 @@ class HarnessSession:
             "pending": pending
             if pending is not None
             else (turn_out.get("pending") or {}),
+            "mcp_tools": (
+                turn_out["mcp_tools"]
+                if isinstance(turn_out.get("mcp_tools"), dict)
+                else {"*": [MCP_TOOLS_ALL]}
+            ),
+            "mcp_auth": bool(turn_out.get("mcp_auth")),
             "messages_json": messages_json
             or str(turn_out.get("messages_json") or ""),
             "was_compressed": bool(turn_out.get("was_compressed")),
@@ -424,6 +491,63 @@ class HarnessSession:
         self.checkpoint_worker.enqueue(
             CheckpointJob(session_id=session_id, snapshot=snap)
         )
+
+    def _session_config_path(self, session_id: str) -> Path:
+        sid = normalize_session_id(session_id)
+        d = self._settings.session_data_dir / "sessions" / sid
+        d.mkdir(parents=True, exist_ok=True)
+        return d / "config.json"
+
+    def get_session_config(self, session_id: str) -> SessionConfig | None:
+        path = self._session_config_path(session_id)
+        if not path.exists():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("session config read failed %s: %s", session_id, exc)
+            return None
+        if not isinstance(data, dict):
+            return None
+        return SessionConfig.from_dict({**data, "session_id": session_id})
+
+    def create_session(
+        self,
+        *,
+        session_id: str,
+        system_prompt: str,
+        mcp_servers: dict[str, str] | None = None,
+        overwrite: bool = False,
+    ) -> SessionConfig:
+        """Bootstrap a session: F0 system_prompt + MCP server name→URL map."""
+        sid = normalize_session_id(session_id)
+        path = self._session_config_path(sid)
+        if path.exists() and not overwrite:
+            raise FileExistsError(f"session already exists: {sid}")
+        cfg = SessionConfig(
+            session_id=sid,
+            system_prompt=(system_prompt or "").strip(),
+            mcp_servers=normalize_mcp_servers(mcp_servers),
+        )
+        if not cfg.system_prompt:
+            raise ValueError("system_prompt is required")
+        path.write_text(
+            json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2) + chr(10),
+            encoding="utf-8",
+        )
+        return cfg
+
+    def get_mcp_servers(self, session_id: str) -> dict[str, str]:
+        cfg = self.get_session_config(session_id)
+        return dict(cfg.mcp_servers) if cfg else {}
+
+    def get_system_prompt(self, session_id: str) -> str | None:
+        cfg = self.get_session_config(session_id)
+        if cfg is None:
+            return None
+        text = (cfg.system_prompt or "").strip()
+        return text or None
+
 
 
 _session: HarnessSession | None = None

@@ -96,3 +96,38 @@ For example, if multiple Grubhub webhook handlers share validation, signature ve
 Only use inheritance when there is a clear **is-a relationship** and the shared behavior has the same semantics across subclasses. If only behavior is reusable without a meaningful class relationship, prefer **composition or helper services**.
 
 Keep the parent focused on genuinely shared behavior and avoid speculative or subclass-specific logic.
+
+# Respect Clean Code Manners
+- Use descriptive, meaningful names for variables, functions, classes, and constants. - Avoid vague names like data, obj, temp, or x unless their meaning is obvious from context.
+- Follow existing project architecture, naming conventions, and coding patterns.
+- Keep functions small, focused, and reusable. Avoid duplicated logic and unnecessary abstractions.
+- Prefer readable, explicit code over clever shortcuts.
+- Reuse existing services, utilities, and shared resources (e.g. application-level thread pools).
+- Handle exceptions explicitly; never silently swallow errors.
+- Avoid unnecessary dependencies and architectural changes.
+- Inspect your changes before finishing. Run relevant tests and use `python -m py_compile` on modified Python files to catch syntax errors.
+
+### Few-shot examples
+
+**Good:** Reuse an existing executor.
+```python
+app.state.executor.submit(process_task, task_id)
+```
+
+**Bad:** Create a new executor per request.
+```python
+ThreadPoolExecutor().submit(process_task, task_id)
+```
+
+**Good:** Handle expected exceptions explicitly.
+```python
+except TimeoutError:
+    logger.warning("Operation timed out")
+    raise
+```
+
+**Bad:** Silently swallow exceptions.
+```python
+except Exception:
+    pass
+```

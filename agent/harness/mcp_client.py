@@ -6,7 +6,6 @@ import asyncio
 import concurrent.futures
 import json
 import logging
-import threading
 from collections.abc import AsyncIterator, Coroutine, Mapping
 from contextlib import asynccontextmanager
 from typing import Any, TypeVar
@@ -222,29 +221,26 @@ class McpClient:
         return _run_async(self._call_tool_async(url, tool, args))
 
 
-_lock = threading.Lock()
-_client: McpClient | None = None
-
 
 def get_mcp_client() -> McpClient:
-    """Process-scoped client seeded from Settings."""
-    global _client
-    if _client is not None:
-        return _client
-    with _lock:
-        if _client is None:
-            from harness.config import get_settings
+    """Build from the bound TurnScope (session servers + decrypted headers).
 
-            s = get_settings()
-            _client = McpClient(
-                servers=s.mcp_servers,
-                headers=s.mcp_headers,
-                api_key=s.harness_api_key,
-            )
-        return _client
+    Policy lives on ``TurnScope`` / ``current_turn_scope`` — no separate
+    MCP ContextVar. Call sites must be inside ``bind_turn_scope``.
+    """
+    from harness.turn_scope import get_turn_scope
 
+    scope = get_turn_scope()
+    if scope is not None:
+        return McpClient(
+            servers=scope.mcp_servers,
+            headers=scope.mcp_headers,
+        )
+    from harness.config import get_settings
 
-def reset_mcp_client() -> None:
-    global _client
-    with _lock:
-        _client = None
+    s = get_settings()
+    return McpClient(
+        servers=s.mcp_servers,
+        headers=s.mcp_headers,
+        api_key=s.harness_api_key,
+    )

@@ -54,6 +54,8 @@ class Settings:
     harness_api_key: str = ""
     mcp_servers: dict[str, str] = field(default_factory=dict)
     mcp_headers: dict[str, str] = field(default_factory=dict)
+    # Dir of X25519 private PEMs named {alias}.pem (sealed-box credentials).
+    mcp_keys_dir: Path = field(default_factory=lambda: Path(""))
 
     @staticmethod
     def _parse_str_dict(raw: str, *, env_name: str) -> dict[str, str]:
@@ -139,6 +141,11 @@ class Settings:
             mcp_headers=cls._parse_str_dict(
                 os.getenv("MCP_HEADERS_JSON", ""), env_name="MCP_HEADERS_JSON"
             ),
+            mcp_keys_dir=Path(
+                os.getenv("MCP_KEYS_DIR")
+                or os.getenv("MCP_RSA_KEYS_DIR")  # back-compat alias
+                or str(root / "data" / "mcp_keys")
+            ),
         )
 
 
@@ -169,4 +176,9 @@ def get_io_executor() -> ThreadPoolExecutor:
             max_workers=workers, thread_name_prefix="harness-io"
         )
     return _io_executor
+
+
+
+# Re-export credential helpers (implementation: harness.cipher).
+from harness.cipher import decrypt_mcp_credentials, encrypt_mcp_credentials  # noqa: E402
 

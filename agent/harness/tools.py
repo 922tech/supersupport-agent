@@ -280,8 +280,14 @@ def list_mcp_tools(server: str) -> str:
                 "servers": client.list_server_names(),
             }
         )
+    from harness.turn_scope import active_mcp_tools, mcp_tool_allowed, mcp_tools_as_jsonable
+
+    allowed = active_mcp_tools()
     payload = []
     for item in tools:
+        tool_name = str(item.get("name") or "")
+        if tool_name and not mcp_tool_allowed(name, tool_name):
+            continue
         entry = {
             "name": item.get("name"),
             "description": item.get("description"),
@@ -292,10 +298,12 @@ def list_mcp_tools(server: str) -> str:
         if item.get("_meta") is not None:
             entry["_meta"] = item.get("_meta")
         payload.append(entry)
-    return json.dumps(
-        {"ok": True, "server": name, "tools": payload},
-        ensure_ascii=False,
-    )
+    from harness.enums import MCP_TOOLS_ALL
+
+    body: dict[str, object] = {"ok": True, "server": name, "tools": payload}
+    if MCP_TOOLS_ALL not in allowed:
+        body["allowed_mcp_tools"] = list(allowed)
+    return json.dumps(body, ensure_ascii=False)
 
 
 @tool
@@ -326,6 +334,28 @@ def call_mcp_tool(server: str, tool_name: str, arguments_json: str = "{}") -> st
                 "servers": client.list_server_names(),
             }
         )
+    from harness.turn_scope import (
+        active_mcp_tools,
+        mcp_tool_allowed,
+        mcp_tools_as_jsonable,
+    )
+
+    if not mcp_tool_allowed(name, tool):
+        return json.dumps(
+            {
+                "ok": False,
+                "error": "TOOL_NOT_AVAILABLE_THIS_TURN",
+                "retry": False,
+                "server": name,
+                "tool": tool,
+                "allowed": mcp_tools_as_jsonable(active_mcp_tools()),
+                "message": (
+                    "Tool not available in current turn; do not retry it. "
+                    "Use an allowed tool or continue without it."
+                ),
+            }
+        )
+
     raw = (arguments_json or "").strip() or "{}"
     try:
         args = json.loads(raw)

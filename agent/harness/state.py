@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from langgraph.graph.message import add_messages
 
-from harness.enums import ApprovalMode, CheckpointStatus
+from harness.enums import MCP_TOOLS_ALL, ApprovalMode, CheckpointStatus
 
 
 class ContextFloors(TypedDict, total=False):
@@ -55,6 +55,8 @@ class AgentState(ContextFloors, total=False):
     status: str  # CheckpointStatus value
     confirmation_id: str
     pending: dict  # PendingConfirmation.to_dict()
+    mcp_tools: dict  # per-turn {server: [tools]|["all"]}; {"*":["all"]} = unrestricted
+    mcp_auth: bool  # headers were present; resume must re-send sealed creds
 
     # Resume blob for OS; graph uses ``messages``
     messages_json: str
@@ -114,6 +116,13 @@ def checkpoint_doc(
         "status": st,
         "confirmation_id": (state.get("confirmation_id") or ""),
         "pending": state.get("pending") or {},
+        "mcp_tools": (
+            state.get("mcp_tools")
+            if isinstance(state.get("mcp_tools"), dict)
+            else {"*": [MCP_TOOLS_ALL]}
+        ),
+        # Never persist secrets — only whether resume must re-supply sealed creds.
+        "mcp_auth": bool(state.get("mcp_auth")),
         "messages_json": (state.get("messages_json") or ""),
         "turn_index": int(
             turn_index if turn_index is not None else (state.get("turn_index") or 0)
@@ -124,4 +133,13 @@ def checkpoint_doc(
         if k == "was_compressed":
             continue
         doc[k] = state.get(k) or ""
+    # Defense in depth: never leak turn-scoped secrets into OpenSearch.
+    for secret_key in (
+        "mcp_headers",
+        "mcp_credentials",
+        "mcp_key_alias",
+        "headers",
+        "credentials",
+    ):
+        doc.pop(secret_key, None)
     return doc
