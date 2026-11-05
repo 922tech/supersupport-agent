@@ -17,7 +17,7 @@ class OpenAIEmbeddingClient:
         self._client = OpenAI(
             api_key=s.openrouter_api_key,
             base_url=s.openrouter_base_url.rstrip("/"),
-            http_client=httpx.Client(proxy=s.http_proxy, timeout=120.0),
+            http_client=httpx.Client(proxy=s.http_proxy, timeout=120.0),  # type: ignore[arg-type]
             default_headers={
                 "HTTP-Referer": "https://supersupport.local",
                 "X-Title": "SuperSupport",

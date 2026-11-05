@@ -10,3 +10,9 @@
 | [mcp-intro-calls.md](./mcp-intro-calls.md) | Intro-call MCP server + meta-tools |
 
 Related: `tasks.md`, `agent/harness/README.md`, root `README.md`.
+
+## Live path (current)
+
+Live voice is **LiveKit only** (Nest `POST /live/room-token` + `livekit_agent` worker with OpenAI RealtimeModel). The old browser WebRTC `/v1/live/*` + `LiveVoiceService` path is removed.
+
+Session context for live uses the same floors as `/v1/turn`: `ContextManager.to_voice_instructions` → `build` → `to_llm_messages` → string flatten. Blocking IO (context fetch, TTS prefetch) shares `get_io_executor()` from `harness.config` (`HARNESS_IO_WORKERS`, default 4).

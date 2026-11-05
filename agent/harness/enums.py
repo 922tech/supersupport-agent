@@ -1,0 +1,34 @@
+"""Shared harness enums (StrEnum so values serialize as plain strings)."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+
+class ApprovalMode(StrEnum):
+    CONFIRM = "confirm"
+    AUTO = "auto"
+
+
+class CheckpointStatus(StrEnum):
+    """Durable turn / checkpoint lifecycle (OpenSearch + TurnResult)."""
+
+    COMPLETE = "complete"
+    AWAITING_CONFIRMATION = "awaiting_confirmation"
+    SUPERSEDED = "superseded"
+
+
+class StreamEventType(StrEnum):
+    """NDJSON event ``type`` values on /v1/turn/stream and resume."""
+
+    STATUS = "status"
+    TOKEN = "token"
+    TOKEN_CLEAR = "token_clear"
+    AUDIO_START = "audio.start"
+    AUDIO = "audio"
+    AUDIO_END = "audio.end"
+    AUDIO_ABORT = "audio.abort"
+    CONFIRMATION_REQUIRED = "confirmation_required"
+    PAUSED = "paused"
+    FINAL = "final"
+    ERROR = "error"

@@ -1,133 +1,250 @@
-"""MCP HTTP client: named servers, list/call on demand (not bound into the LLM tool list)."""
+"""MCP client via the official SDK — any Streamable HTTP endpoint by name or URL."""
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import json
 import logging
-import os
-import urllib.request
-from typing import Any
+import threading
+from collections.abc import AsyncIterator, Coroutine, Mapping
+from contextlib import asynccontextmanager
+from typing import Any, TypeVar
+from urllib.parse import urlparse
 
-from harness.runtime import current_session_id, current_user_id
+from mcp import ClientSession, types
+from mcp.client.streamable_http import streamablehttp_client
+
+from harness.hitl import ToolCategory, category_from_tool_descriptor
+from harness.turn_scope import active_session_id, active_user_id
 
 logger = logging.getLogger(__name__)
 
-
-def _nest_base() -> str:
-    return (
-        os.environ.get("NEST_HTTP_URL")
-        or os.environ.get("VOICE_API_URL")
-        or "http://127.0.0.1:3002"
-    ).rstrip("/")
+T = TypeVar("T")
 
 
-def _harness_key() -> str:
-    return (os.environ.get("HARNESS_API_KEY") or "").strip()
+def _is_http_url(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+    except Exception:  # noqa: BLE001
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
-def mcp_servers() -> dict[str, str]:
-    """Registry of MCP server name → HTTP endpoint.
+def _run_async(coro: Coroutine[Any, Any, T]) -> T:
+    """Run an async coroutine from sync harness code (tools / turn resume)."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    # Already inside an event loop (e.g. LiveKit): run on a fresh thread.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
 
-    Names only are advertised in the system prompt; tools are fetched via
-    list_mcp_tools(server=...).
+
+def _tool_as_dict(tool: types.Tool) -> dict[str, Any]:
+    return tool.model_dump(by_alias=True, exclude_none=True)
+
+
+def _result_as_text(result: types.CallToolResult) -> str:
+    texts: list[str] = []
+    for block in result.content or []:
+        text = getattr(block, "text", None)
+        if isinstance(text, str) and text:
+            texts.append(text)
+    body = "\n".join(texts) if texts else result.model_dump_json(by_alias=True)
+    if result.isError:
+        return json.dumps({"ok": False, "error": body})
+    return body
+
+
+class McpClient:
+    """Official MCP SDK client for Streamable HTTP servers.
+
+    Resolve a registry name or pass a raw http(s) URL. No product servers baked in.
     """
-    intro = (
-        os.environ.get("INTRO_CALLS_MCP_URL")
-        or f"{_nest_base()}/mcp/intro-calls"
-    )
-    # Optional JSON override: {"intro-calls":"http://...","other":"http://..."}
-    raw = (os.environ.get("MCP_SERVERS_JSON") or "").strip()
-    if raw:
-        try:
-            data = json.loads(raw)
-            if isinstance(data, dict) and data:
-                return {str(k): str(v) for k, v in data.items() if k and v}
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("MCP_SERVERS_JSON invalid: %s", exc)
-    return {"intro-calls": intro}
 
-
-def list_server_names() -> list[str]:
-    return sorted(mcp_servers().keys())
-
-
-def mcp_request(
-    server: str,
-    method: str,
-    params: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    name = (server or "").strip()
-    url = mcp_servers().get(name)
-    if not url:
-        raise ValueError(
-            f"Unknown MCP server {name!r}. Known: {', '.join(list_server_names()) or '(none)'}"
+    def __init__(
+        self,
+        *,
+        servers: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        api_key: str | None = None,
+        timeout: float = 30.0,
+        sse_read_timeout: float = 300.0,
+        client_name: str = "supersupport-harness",
+        client_version: str = "0.1.0",
+    ) -> None:
+        self._servers: dict[str, str] = {
+            str(k).strip(): str(v).strip().rstrip("/")
+            for k, v in dict(servers or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
+        self._headers: dict[str, str] = {
+            str(k): str(v) for k, v in dict(headers or {}).items() if k
+        }
+        key = (api_key or "").strip()
+        if key and "Authorization" not in self._headers:
+            self._headers["Authorization"] = f"Bearer {key}"
+        self._timeout = timeout
+        self._sse_read_timeout = sse_read_timeout
+        self._client_info = types.Implementation(
+            name=client_name,
+            version=client_version,
         )
-    payload = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params or {},
-    }
-    data = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    key = _harness_key()
-    if key:
-        headers["X-Harness-Key"] = key
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    if "error" in body and body["error"]:
-        raise RuntimeError(str(body["error"]))
-    return body.get("result") or {}
+        # catalog keyed by resolved URL
+        self._tool_catalog: dict[str, dict[str, dict[str, Any]]] = {}
+
+    # --- registry -----------------------------------------------------------
+
+    def register(self, name: str, url: str) -> None:
+        key = (name or "").strip()
+        endpoint = (url or "").strip().rstrip("/")
+        if not key or not endpoint:
+            raise ValueError("name and url are required")
+        if not _is_http_url(endpoint):
+            raise ValueError(f"url must be http(s), got {endpoint!r}")
+        self._servers[key] = endpoint
+
+    def unregister(self, name: str) -> None:
+        self._servers.pop((name or "").strip(), None)
+
+    def servers(self) -> dict[str, str]:
+        return dict(self._servers)
+
+    def list_server_names(self) -> list[str]:
+        return sorted(self._servers.keys())
+
+    def resolve(self, server: str) -> str:
+        """Resolve a registry name or pass through an http(s) URL."""
+        key = (server or "").strip()
+        if not key:
+            raise ValueError("server is required")
+        if key in self._servers:
+            return self._servers[key]
+        if _is_http_url(key):
+            return key.rstrip("/")
+        known = ", ".join(self.list_server_names()) or "(none)"
+        raise ValueError(
+            f"Unknown MCP server {key!r}. Known names: {known}. "
+            "Pass a registered name or an http(s) URL."
+        )
+
+    # --- session ------------------------------------------------------------
+
+    @asynccontextmanager
+    async def _session(self, url: str) -> AsyncIterator[ClientSession]:
+        headers = dict(self._headers) or None
+        async with streamablehttp_client(
+            url,
+            headers=headers,
+            timeout=self._timeout,
+            sse_read_timeout=self._sse_read_timeout,
+        ) as (read, write, _get_session_id):
+            async with ClientSession(
+                read,
+                write,
+                client_info=self._client_info,
+            ) as session:
+                await session.initialize()
+                yield session
+
+    async def _list_tools_async(self, url: str) -> list[dict[str, Any]]:
+        async with self._session(url) as session:
+            listed = await session.list_tools()
+            tools = [_tool_as_dict(t) for t in listed.tools]
+            self._tool_catalog[url] = {
+                str(t.get("name") or ""): t for t in tools if t.get("name")
+            }
+            return tools
+
+    async def _call_tool_async(
+        self,
+        url: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> str:
+        async with self._session(url) as session:
+            result = await session.call_tool(tool_name, arguments=arguments)
+            return _result_as_text(result)
+
+    # --- public sync API ----------------------------------------------------
+
+    @staticmethod
+    def _inject_context(arguments: dict[str, Any]) -> dict[str, Any]:
+        out = {k: v for k, v in arguments.items() if v is not None}
+        sid = active_session_id()
+        uid = active_user_id()
+        if sid and not out.get("session_id"):
+            out["session_id"] = sid
+        if uid and not out.get("user_id"):
+            out["user_id"] = uid
+        return out
+
+    def list_tools(self, server: str) -> list[dict[str, Any]]:
+        url = self.resolve(server)
+        return _run_async(self._list_tools_async(url))
+
+    def classify_tool(self, server: str, tool_name: str) -> ToolCategory:
+        """Category for gating. Unknown → UNKNOWN (fail closed under confirm)."""
+        url = self.resolve(server)
+        tool = (tool_name or "").strip()
+        catalog = self._tool_catalog.get(url)
+        if catalog is None:
+            try:
+                self.list_tools(url)
+            except Exception:  # noqa: BLE001
+                logger.exception("MCP list_tools failed for classify server=%s", server)
+                return ToolCategory.UNKNOWN
+            catalog = self._tool_catalog.get(url) or {}
+        desc = catalog.get(tool)
+        if not desc:
+            try:
+                self.list_tools(url)
+            except Exception:  # noqa: BLE001
+                return ToolCategory.UNKNOWN
+            desc = (self._tool_catalog.get(url) or {}).get(tool)
+        if not desc:
+            return ToolCategory.UNKNOWN
+        return category_from_tool_descriptor(desc)
+
+    def call_tool(
+        self,
+        server: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> str:
+        url = self.resolve(server)
+        tool = (tool_name or "").strip()
+        if not tool:
+            raise ValueError("tool_name is required")
+        args = self._inject_context(dict(arguments or {}))
+        return _run_async(self._call_tool_async(url, tool, args))
 
 
-def _inject_context(arguments: dict[str, Any]) -> dict[str, Any]:
-    out = {k: v for k, v in arguments.items() if v is not None}
-    sid = (current_session_id.get() or "").strip()
-    uid = (current_user_id.get() or "").strip()
-    if sid and not out.get("session_id"):
-        out["session_id"] = sid
-    if uid and not out.get("user_id"):
-        out["user_id"] = uid
-    return out
+_lock = threading.Lock()
+_client: McpClient | None = None
 
 
-def list_tools(server: str) -> list[dict[str, Any]]:
-    name = (server or "").strip()
-    mcp_request(
-        name,
-        "initialize",
-        {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "supersupport-harness", "version": "0.1.0"},
-        },
-    )
-    listed = mcp_request(name, "tools/list")
-    tools = listed.get("tools") or []
-    return [t for t in tools if isinstance(t, dict)]
+def get_mcp_client() -> McpClient:
+    """Process-scoped client seeded from Settings."""
+    global _client
+    if _client is not None:
+        return _client
+    with _lock:
+        if _client is None:
+            from harness.config import get_settings
+
+            s = get_settings()
+            _client = McpClient(
+                servers=s.mcp_servers,
+                headers=s.mcp_headers,
+                api_key=s.harness_api_key,
+            )
+        return _client
 
 
-def call_tool(
-    server: str,
-    tool_name: str,
-    arguments: dict[str, Any] | None = None,
-) -> str:
-    name = (server or "").strip()
-    tool = (tool_name or "").strip()
-    if not tool:
-        raise ValueError("tool_name is required")
-    args = _inject_context(dict(arguments or {}))
-    result = mcp_request(
-        name, "tools/call", {"name": tool, "arguments": args}
-    )
-    content = result.get("content") or []
-    texts = [
-        c.get("text", "")
-        for c in content
-        if isinstance(c, dict) and c.get("type") == "text"
-    ]
-    text = "\n".join(t for t in texts if t) or json.dumps(result)
-    if result.get("isError"):
-        return json.dumps({"ok": False, "error": text})
-    return text
+def reset_mcp_client() -> None:
+    global _client
+    with _lock:
+        _client = None

@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import logging
-import uuid
 from abc import ABC, abstractmethod
-from datetime import datetime, timezone
 from typing import Any
 
 from opensearchpy import OpenSearch
 
 from harness.config import Settings, get_settings
+from harness.state import checkpoint_doc
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +84,12 @@ class OpenSearchCheckpointRepository(CheckpointRepository):
                     "tail_turns": {"type": "text"},
                     "datetime_line": {"type": "keyword"},
                     "user_text": {"type": "text"},
+                    "status": {"type": "keyword"},
+                    "confirmation_id": {"type": "keyword"},
+                    "approval_mode": {"type": "keyword"},
+                    "pending": {"type": "object", "enabled": True},
+                    "messages_json": {"type": "text", "index": False},
+                    "user_id": {"type": "keyword"},
                 }
             },
         }
@@ -94,26 +99,9 @@ class OpenSearchCheckpointRepository(CheckpointRepository):
         sid = (session_id or "").strip()
         if not sid:
             raise ValueError("session_id required")
-        checkpoint_id = str(uuid.uuid4())
-        updated_at = datetime.now(timezone.utc).isoformat()
-        doc = {
-            "session_id": sid,
-            "checkpoint_id": checkpoint_id,
-            "turn_index": int(snapshot.get("turn_index") or 0),
-            "updated_at": updated_at,
-            "was_compressed": bool(snapshot.get("was_compressed")),
-            "reply": snapshot.get("reply") or "",
-            "system": snapshot.get("system") or "",
-            "user_md": snapshot.get("user_md") or "",
-            "agent_md": snapshot.get("agent_md") or "",
-            "ltm": snapshot.get("ltm") or "",
-            "start_turns": snapshot.get("start_turns") or "",
-            "compressed": snapshot.get("compressed") or "",
-            "middle_turns": snapshot.get("middle_turns") or "",
-            "tail_turns": snapshot.get("tail_turns") or "",
-            "datetime_line": snapshot.get("datetime_line") or "",
-            "user_text": snapshot.get("user_text") or "",
-        }
+        # Field list owned by harness.state.checkpoint_doc (AgentState projection).
+        doc = checkpoint_doc({**snapshot, "session_id": sid})
+        checkpoint_id = str(doc["checkpoint_id"])
         self._client.index(
             index=self.index, id=checkpoint_id, body=doc, refresh=False
         )

@@ -10,9 +10,9 @@ import contextvars
 import logging
 import queue
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from harness.config import get_io_executor
 from harness.runtime import emit_audio, emit_audio_abort, emit_audio_end, emit_audio_start
 from harness.tts import split_speakable, stream_speech
 
@@ -54,7 +54,6 @@ class LiveTtsBridge:
         self._lock = threading.Lock()
         self._emitted_audio = False
         self._ctx = contextvars.copy_context()
-        self._pool: ThreadPoolExecutor | None = None
 
     @property
     def emitted_audio(self) -> bool:
@@ -104,9 +103,6 @@ class LiveTtsBridge:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
-            self._pool = ThreadPoolExecutor(
-                max_workers=_PREFETCH, thread_name_prefix="tts-fetch"
-            )
             self._thread = threading.Thread(
                 target=self._ctx.run,
                 args=(self._loop,),
@@ -120,15 +116,9 @@ class LiveTtsBridge:
         if t is not None and t.is_alive():
             t.join(timeout=120)
         self._thread = None
-        pool = self._pool
-        self._pool = None
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
 
     def _loop(self) -> None:
-        pool = self._pool
-        if pool is None:
-            return
+        pool = get_io_executor()
 
         # Jobs submitted for TTS, waiting to be played in order.
         pipeline: list[_TtsJob] = []

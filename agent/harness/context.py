@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 
@@ -13,13 +12,12 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
-from harness.config import Settings, get_settings
+from harness.config import Settings, get_io_executor, get_settings
 from harness.prompts import SYSTEM_PROMPT
 from harness.repos.history import HistoryMessage, HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
-from harness.state import AgentState
-from harness.runtime import current_user_id
+from harness.state import AgentState, ContextFloors
 from harness.token_budget import TokenBudget
 
 
@@ -39,22 +37,31 @@ class ContextManager:
         ltm: LongTermMemoryRepository | None = None,
         settings: Settings | None = None,
         checkpoint_repo: Any | None = None,
+        system_prompt: str | None = None,
     ) -> None:
         self._history = history
         self._memory = memory
         self._ltm = ltm
         self._settings = settings or get_settings()
         self._checkpoint = checkpoint_repo
+        self._system_prompt = SYSTEM_PROMPT if system_prompt is None else system_prompt
         # Structured groups for the last build (not put on LangGraph state).
         self._groups: dict[
             str, tuple[list[list[HistoryMessage]], list[list[HistoryMessage]], list[list[HistoryMessage]]]
         ] = {}
 
-    def build(self, session_id: str, user_text: str) -> dict:
-        """Assemble modular context fields for AgentState (partial update)."""
+    def build(
+        self,
+        session_id: str,
+        user_text: str,
+        *,
+        user_id: str = "",
+        system_prompt: str | None = None,
+    ) -> ContextFloors:
+        """Assemble floor modules for AgentState (partial update)."""
         s = self._settings
         tb = TokenBudget
-        user_id = (current_user_id.get() or s.ltm_user_id or "").strip()
+        user_id = (user_id or s.ltm_user_id or "").strip()
 
         prev_was_compressed = False
         if self._checkpoint is not None:
@@ -79,17 +86,18 @@ class ContextManager:
                 return ""
             return self._ltm.fetch(session_id, user_text, user_id=user_id)
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            f_hist = pool.submit(_hist)
-            f_user = pool.submit(_user_md)
-            f_agent = pool.submit(_agent_md)
-            f_ltm = pool.submit(_ltm)
-            msgs = f_hist.result()
-            user_raw = f_user.result()
-            agent_raw = f_agent.result()
-            ltm_raw = f_ltm.result()
+        pool = get_io_executor()
+        f_hist = pool.submit(_hist)
+        f_user = pool.submit(_user_md)
+        f_agent = pool.submit(_agent_md)
+        f_ltm = pool.submit(_ltm)
+        msgs = f_hist.result()
+        user_raw = f_user.result()
+        agent_raw = f_agent.result()
+        ltm_raw = f_ltm.result()
 
-        system = tb.truncate_to(SYSTEM_PROMPT, s.budget_system)
+        prompt = self._system_prompt if system_prompt is None else system_prompt
+        system = tb.truncate_to(prompt, s.budget_system)
         user_md = tb.truncate_to(user_raw, s.budget_user_md)
         agent_md = tb.truncate_to(agent_raw, s.budget_agent_md)
         ltm = tb.truncate_to(ltm_raw, s.budget_ltm)
@@ -148,7 +156,7 @@ class ContextManager:
         self._groups[session_id] = (start_g, middle_g, tail_g)
         was_compressed = bool((compressed or "").strip()) or prev_was_compressed
 
-        return {
+        floors: ContextFloors = {
             "system": system,
             "user_md": user_md,
             "agent_md": agent_md,
@@ -158,10 +166,60 @@ class ContextManager:
             "middle_turns": middle_turns,
             "tail_turns": tail_turns,
             "datetime_line": datetime_line,
-            "session_id": session_id,
-            "user_text": user_text,
             "was_compressed": was_compressed,
         }
+        return floors
+
+    def to_voice_instructions(
+        self,
+        session_id: str,
+        user_text: str = "",
+        *,
+        user_id: str = "",
+        max_chars: int | None = None,
+        include_roof: bool = False,
+        system_prompt: str | None = None,
+    ) -> str:
+        """Same floors as turn; string form for Realtime/LiveKit instructions."""
+        floors = self.build(
+            session_id,
+            user_text,
+            user_id=user_id,
+            system_prompt=system_prompt,
+        )
+        state: AgentState = {
+            **floors,
+            "session_id": session_id,
+            "user_text": user_text,
+        }
+        messages = self.to_llm_messages(state)
+        if not include_roof and messages and isinstance(messages[-1], HumanMessage):
+            # live session already has the current user utterance in chat_ctx
+            messages = messages[:-1]
+        text = self._messages_to_instruction_text(messages)
+        if max_chars is not None and len(text) > max_chars:
+            text = text[: max_chars - 20].rstrip() + "\n…[truncated]"
+        return text
+
+    @staticmethod
+    def _messages_to_instruction_text(messages: list[BaseMessage]) -> str:
+        parts: list[str] = []
+        for m in messages:
+            body = m.content if isinstance(m.content, str) else str(m.content)
+            if isinstance(m, SystemMessage):
+                parts.append(body)
+            elif isinstance(m, HumanMessage):
+                parts.append(f"USER: {body}")
+            elif isinstance(m, AIMessage):
+                if getattr(m, "tool_calls", None):
+                    parts.append(f"ASSISTANT_TOOLS: {m.tool_calls}")
+                if body:
+                    parts.append(f"ASSISTANT: {body}")
+            elif isinstance(m, ToolMessage):
+                parts.append(f"TOOL: {body}")  # already stubbed by to_llm_messages
+            else:
+                parts.append(body)
+        return "\n\n".join(p for p in parts if p and str(p).strip())
 
     def to_llm_messages(self, state: AgentState) -> list[BaseMessage]:
         """F0 → F1 → F3 → F4 → F5 → F6 → roof (prefix-stable left, volatile right)."""
@@ -169,7 +227,7 @@ class ContextManager:
         session_id = state.get("session_id") or ""
 
         # F0 — stable system
-        out.append(SystemMessage(content=state.get("system") or SYSTEM_PROMPT))
+        out.append(SystemMessage(content=state.get("system") or self._system_prompt))
 
         # F1 — session memory only (no LTM / history / datetime)
         user_md = (state.get("user_md") or "").strip()

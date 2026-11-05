@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from harness.runtime import current_session_id, current_user_id
+from harness.enums import ApprovalMode
+from harness.hitl import ConfirmationRequired
+from harness.turn_scope import TurnScope, bind_turn_scope, make_turn_scope
 from harness.tools import get_agent_tools
 
 
@@ -55,8 +57,10 @@ def invoke_tool(
     *,
     session_id: str = "",
     user_id: str = "",
+    approval_mode: ApprovalMode | str | None = None,
+    turn_scope: TurnScope | None = None,
 ) -> str:
-    """Run a harness tool by name with session/user context bound."""
+    """Run a harness tool by name with TurnScope bound."""
     tools = {t.name: t for t in get_agent_tools()}
     tool = tools.get((name or "").strip())
     if tool is None:
@@ -68,18 +72,24 @@ def invoke_tool(
                 "tools": sorted(tools),
             }
         )
-    sid = (session_id or "").strip()
-    uid = (user_id or "").strip()
-    tok_s = current_session_id.set(sid)
-    tok_u = current_user_id.set(uid)
-    try:
+    scope = turn_scope or make_turn_scope(
+        session_id=session_id,
+        user_id=user_id,
+        approval_mode=approval_mode,
+    )
+    with bind_turn_scope(scope):
         args = arguments if isinstance(arguments, dict) else {}
-        result = tool.invoke(args)
+        try:
+            result = tool.invoke(args)
+        except ConfirmationRequired as exc:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "CONFIRMATION_REQUIRED",
+                    "pending": exc.pending.to_dict(),
+                },
+                ensure_ascii=False,
+            )
         if isinstance(result, str):
             return result
         return json.dumps(result, ensure_ascii=False)
-    except Exception as exc:  # noqa: BLE001
-        return json.dumps({"ok": False, "error": str(exc)})
-    finally:
-        current_user_id.reset(tok_u)
-        current_session_id.reset(tok_s)

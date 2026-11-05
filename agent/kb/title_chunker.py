@@ -85,9 +85,10 @@ def title_chunker(
             f"got {output_format!r}"
         ) from e
     if hierarchy is not None:
-        hierarchy = int(hierarchy)
-        if hierarchy not in (1, 2, 3, 4, 5):
+        h = int(hierarchy)
+        if h not in (1, 2, 3, 4, 5):
             raise ValueError(f"hierarchy must be 1..5 or None, got {hierarchy!r}")
+        hierarchy = h  # type: ignore[assignment]
 
     bin_path = _resolve_bin()
     if not bin_path.is_file():

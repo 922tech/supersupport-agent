@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from typing import Any
+
 import httpx
 from langchain_openai import ChatOpenAI
+from pydantic import SecretStr
 
 from harness.config import Settings, get_settings
 
@@ -18,11 +21,11 @@ class OpenRouterChatFactory:
         tools: list | None = None,
         model: str | None = None,
         temperature: float = 0.4,
-    ) -> ChatOpenAI:
+    ) -> Any:
         s = self._settings
         http_client = httpx.Client(proxy=s.http_proxy, timeout=120.0)
         llm = ChatOpenAI(
-            api_key=s.openrouter_api_key,
+            api_key=SecretStr(s.openrouter_api_key),
             model=model or s.openrouter_model,
             base_url=s.openrouter_base_url,
             temperature=temperature,
@@ -36,6 +39,6 @@ class OpenRouterChatFactory:
             return llm.bind_tools(tools)
         return llm
 
-    def create_judge(self) -> ChatOpenAI:
+    def create_judge(self) -> Any:
         s = self._settings
         return self.create(model=s.openrouter_judge_model, temperature=0.1)

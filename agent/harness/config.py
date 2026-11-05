@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from harness.enums import ApprovalMode
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,28 @@ class Settings:
     start_n: int = 2
     middle_n: int = 4
     tail_n: int = 6
+    io_workers: int = 4
+    approval_mode: ApprovalMode = ApprovalMode.CONFIRM
+    harness_api_key: str = ""
+    mcp_servers: dict[str, str] = field(default_factory=dict)
+    mcp_headers: dict[str, str] = field(default_factory=dict)
+
+    @staticmethod
+    def _parse_str_dict(raw: str, *, env_name: str) -> dict[str, str]:
+        text = (raw or "").strip()
+        if not text:
+            return {}
+        try:
+            data = json.loads(text)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"{env_name} must be a JSON object: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"{env_name} must be a JSON object")
+        return {
+            str(k).strip(): str(v).strip()
+            for k, v in data.items()
+            if str(k).strip() and v is not None and str(v).strip()
+        }
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -97,6 +123,22 @@ class Settings:
             ),
             ltm_every_n_turns=int(os.getenv("LTM_EVERY_N_TURNS", "1")),
             judge_max_rounds=int(os.getenv("JUDGE_MAX_ROUNDS", "2")),
+            io_workers=max(1, int(os.getenv("HARNESS_IO_WORKERS", "4"))),
+            approval_mode=(
+                ApprovalMode.AUTO
+                if (os.getenv("HARNESS_APPROVAL_MODE", "confirm") or "")
+                .strip()
+                .lower()
+                == ApprovalMode.AUTO
+                else ApprovalMode.CONFIRM
+            ),
+            harness_api_key=(os.getenv("HARNESS_API_KEY") or "").strip(),
+            mcp_servers=cls._parse_str_dict(
+                os.getenv("MCP_SERVERS_JSON", ""), env_name="MCP_SERVERS_JSON"
+            ),
+            mcp_headers=cls._parse_str_dict(
+                os.getenv("MCP_HEADERS_JSON", ""), env_name="MCP_HEADERS_JSON"
+            ),
         )
 
 
@@ -113,3 +155,18 @@ def get_settings() -> Settings:
 def reset_settings() -> None:
     global _settings
     _settings = None
+
+
+_io_executor: ThreadPoolExecutor | None = None
+
+
+def get_io_executor() -> ThreadPoolExecutor:
+    """Process-scoped pool for blocking IO (context build, TTS prefetch, etc.)."""
+    global _io_executor
+    if _io_executor is None:
+        workers = get_settings().io_workers
+        _io_executor = ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="harness-io"
+        )
+    return _io_executor
+

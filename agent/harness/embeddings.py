@@ -41,8 +41,11 @@ class OpenRouterEmbedder:
             raise RuntimeError(f"Embedding failed: {res.status_code}")
         data = res.json()
         vec = data["data"][0]["embedding"]
-        if len(vec) != self._settings.embedding_dims:
+        if not isinstance(vec, list):
+            raise RuntimeError("Embedding payload is not a list")
+        out = [float(x) for x in vec]
+        if len(out) != self._settings.embedding_dims:
             raise RuntimeError(
-                f"Expected {self._settings.embedding_dims}-d embedding, got {len(vec)}"
+                f"Expected {self._settings.embedding_dims}-d embedding, got {len(out)}"
             )
-        return vec
+        return out

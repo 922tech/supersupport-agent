@@ -1,23 +1,23 @@
+"""Unified AgentState: graph state + OpenSearch checkpoint projection.
+
+Floors are ``ContextFloors``; ``AgentState`` inherits them. Ephemeral agent
+scratchpad (todos/plans cleared each turn) is deferred — not AGENT.md.
+"""
+
 from __future__ import annotations
 
-from typing import Annotated, TypedDict
+from datetime import datetime, timezone
+from typing import Annotated, Any, TypedDict, get_type_hints
+from uuid import uuid4
 
 from langgraph.graph.message import add_messages
 
+from harness.enums import ApprovalMode, CheckpointStatus
 
-class AgentState(TypedDict, total=False):
-    """LangGraph state: turn I/O + modular session context + tool-loop messages."""
 
-    # Turn I/O (required on invoke)
-    session_id: str
-    user_text: str
-    reply: str
+class ContextFloors(TypedDict, total=False):
+    """F0–F6 context modules (prefix-cache order). Built by ContextManager."""
 
-    # Judge retry hints (tool-enabled SuperSupport rounds)
-    judge_feedback: str
-    previous_draft: str
-
-    # Context modules (filled by ContextManager.build)
     system: str
     user_md: str
     agent_md: str
@@ -29,5 +29,99 @@ class AgentState(TypedDict, total=False):
     datetime_line: str
     was_compressed: bool
 
-    # Working LLM / tool-loop transcript
+
+# Derived from ContextFloors — do not hand-maintain a parallel list.
+CONTEXT_FLOOR_KEYS: tuple[str, ...] = tuple(get_type_hints(ContextFloors).keys())
+
+class AgentState(ContextFloors, total=False):
+    """Graph state = ContextFloors + turn I/O + HITL + working messages.
+
+    Runtime-only: ``messages``.
+    Durable projection: ``checkpoint_doc`` / ``floors_of``.
+    """
+
+    # Turn I/O
+    session_id: str
+    user_id: str
+    user_text: str
+    reply: str
+    approval_mode: str  # ApprovalMode value
+
+    # Judge retry hints
+    judge_feedback: str
+    previous_draft: str
+
+    # HITL
+    status: str  # CheckpointStatus value
+    confirmation_id: str
+    pending: dict  # PendingConfirmation.to_dict()
+
+    # Resume blob for OS; graph uses ``messages``
+    messages_json: str
+    turn_index: int
+
+    # Working ReAct trail
     messages: Annotated[list, add_messages]
+
+
+def floors_of(state: ContextFloors | AgentState | dict[str, Any]) -> ContextFloors:
+    """Context floor modules only."""
+    raw = dict(state)
+    out: dict[str, Any] = {}
+    for k in CONTEXT_FLOOR_KEYS:
+        if k in raw:
+            out[k] = raw[k]
+    return out  # type: ignore[return-value]
+
+
+def merge_floors(
+    state: AgentState | dict[str, Any],
+    floors: ContextFloors | dict[str, Any],
+) -> AgentState:
+    """Apply ContextManager.build output onto state."""
+    out: dict[str, Any] = dict(state)
+    floor_raw = dict(floors)
+    for k in CONTEXT_FLOOR_KEYS:
+        if k in floor_raw:
+            out[k] = floor_raw[k]
+    return out  # type: ignore[return-value]
+
+
+def checkpoint_doc(
+    state: AgentState | dict[str, Any],
+    *,
+    checkpoint_id: str | None = None,
+    updated_at: str | None = None,
+    turn_index: int | None = None,
+    status: CheckpointStatus | str | None = None,
+) -> dict[str, Any]:
+    """Project AgentState → OpenSearch checkpoint document."""
+    cid = checkpoint_id or str(uuid4())
+    ts = updated_at or datetime.now(timezone.utc).isoformat()
+    st = status if status is not None else state.get("status")
+    if st is None or st == "":
+        st = CheckpointStatus.COMPLETE
+    st = str(st)
+
+    doc: dict[str, Any] = {
+        "checkpoint_id": cid,
+        "updated_at": ts,
+        "session_id": (state.get("session_id") or ""),
+        "user_id": (state.get("user_id") or ""),
+        "user_text": (state.get("user_text") or ""),
+        "reply": (state.get("reply") or ""),
+        "approval_mode": (state.get("approval_mode") or ApprovalMode.CONFIRM),
+        "status": st,
+        "confirmation_id": (state.get("confirmation_id") or ""),
+        "pending": state.get("pending") or {},
+        "messages_json": (state.get("messages_json") or ""),
+        "turn_index": int(
+            turn_index if turn_index is not None else (state.get("turn_index") or 0)
+        ),
+        "was_compressed": bool(state.get("was_compressed")),
+    }
+    for k in CONTEXT_FLOOR_KEYS:
+        if k == "was_compressed":
+            continue
+        doc[k] = state.get(k) or ""
+    return doc

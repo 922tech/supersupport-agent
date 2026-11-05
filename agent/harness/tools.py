@@ -11,7 +11,7 @@ from langchain_core.tools import tool
 
 from harness.config import get_settings
 from harness.clients import get_history_repo, get_kb_retriever, get_memory_repo
-from harness.runtime import current_session_id, current_user_id
+from harness.turn_scope import active_session_id, active_user_id
 from harness.token_budget import TokenBudget
 
 Target = Literal["user", "agent"]
@@ -29,8 +29,8 @@ def _budget_for(target: str) -> int:
 
 def _ids_for(target: str) -> tuple[str, str] | str:
     """Return (session_id, user_id) or an error JSON string."""
-    session_id = current_session_id.get()
-    user_id = (current_user_id.get() or get_settings().ltm_user_id or "").strip()
+    session_id = active_session_id()
+    user_id = active_user_id()
     if target == "user":
         if not user_id:
             return json.dumps(
@@ -198,7 +198,7 @@ def search_session(query: str, top_k: int = 5) -> str:
     Use ONLY when user has referred to something about past BUT you cannot see it right now
         "conversations: 'what did we do about X', 'where did we leave Y', 'did you do Z'" (whilst you dont know about X,Y,Z)
     """
-    session_id = current_session_id.get()
+    session_id = active_session_id()
     if not session_id:
         return json.dumps(
             {"ok": False, "error": "NO_SESSION", "hits": []}
@@ -255,38 +255,43 @@ def list_pages() -> str:
 def list_mcp_tools(server: str) -> str:
     """List tools available on a named MCP server (name + description + input schema).
 
-    Available server names are listed in the system prompt (e.g. intro-calls).
+    `server` is a registered name or an http(s) MCP URL.
     Call this before call_mcp_tool when you need the exact tool names/arguments.
     """
-    from harness.mcp_client import list_server_names, list_tools
+    from harness.mcp_client import get_mcp_client
 
+    client = get_mcp_client()
     name = (server or "").strip()
     if not name:
         return json.dumps(
             {
                 "ok": False,
                 "error": "SERVER_REQUIRED",
-                "servers": list_server_names(),
+                "servers": client.list_server_names(),
             }
         )
     try:
-        tools = list_tools(name)
+        tools = client.list_tools(name)
     except Exception as exc:  # noqa: BLE001
         return json.dumps(
             {
                 "ok": False,
                 "error": str(exc),
-                "servers": list_server_names(),
+                "servers": client.list_server_names(),
             }
         )
-    payload = [
-        {
+    payload = []
+    for item in tools:
+        entry = {
             "name": item.get("name"),
             "description": item.get("description"),
             "inputSchema": item.get("inputSchema"),
         }
-        for item in tools
-    ]
+        if item.get("annotations") is not None:
+            entry["annotations"] = item.get("annotations")
+        if item.get("_meta") is not None:
+            entry["_meta"] = item.get("_meta")
+        payload.append(entry)
     return json.dumps(
         {"ok": True, "server": name, "tools": payload},
         ensure_ascii=False,
@@ -297,11 +302,20 @@ def list_mcp_tools(server: str) -> str:
 def call_mcp_tool(server: str, tool_name: str, arguments_json: str = "{}") -> str:
     """Invoke a tool on a named MCP server.
 
+    `server` is a registered name or an http(s) MCP URL.
     Use list_mcp_tools(server) first to see tool names and argument schemas.
     arguments_json: JSON object string of tool arguments (not a Python dict).
+    Non-read tools pause for confirmation when approval_mode=confirm.
     """
-    from harness.mcp_client import call_tool, list_server_names
+    from harness.hitl import (
+        ConfirmationRequired,
+        PendingConfirmation,
+        needs_confirmation,
+    )
+    from harness.mcp_client import get_mcp_client
+    from harness.turn_scope import active_approval_mode
 
+    client = get_mcp_client()
     name = (server or "").strip()
     tool = (tool_name or "").strip()
     if not name or not tool:
@@ -309,7 +323,7 @@ def call_mcp_tool(server: str, tool_name: str, arguments_json: str = "{}") -> st
             {
                 "ok": False,
                 "error": "SERVER_AND_TOOL_REQUIRED",
-                "servers": list_server_names(),
+                "servers": client.list_server_names(),
             }
         )
     raw = (arguments_json or "").strip() or "{}"
@@ -319,8 +333,22 @@ def call_mcp_tool(server: str, tool_name: str, arguments_json: str = "{}") -> st
             raise ValueError("arguments_json must be a JSON object")
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"ok": False, "error": f"BAD_ARGUMENTS_JSON: {exc}"})
+
+    category = client.classify_tool(name, tool)
+    mode = active_approval_mode()
+    if needs_confirmation(category, mode):
+        raise ConfirmationRequired(
+            PendingConfirmation.create(
+                server=name,
+                tool_name=tool,
+                arguments=args,
+                category=category,
+            )
+        )
     try:
-        return call_tool(name, tool, args)
+        return client.call_tool(name, tool, args)
+    except ConfirmationRequired:
+        raise
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"ok": False, "error": str(exc)})
 

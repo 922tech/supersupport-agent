@@ -9,7 +9,7 @@ import urllib.request
 
 from langchain_core.tools import tool
 
-from harness.runtime import current_session_id, current_user_id
+from harness.turn_scope import active_session_id, active_user_id
 
 
 def _nest_base() -> str:
@@ -89,8 +89,8 @@ def create_intro_call(
         "timezone": (timezone or "").strip(),
         "channel": (channel or "").strip(),
         "notes": (notes or "").strip(),
-        "session_id": current_session_id.get() or "",
-        "user_id": current_user_id.get() or "",
+        "session_id": active_session_id(),
+        "user_id": active_user_id(),
     }
     if not args["email"] or not args["availability"] or not args["timezone"] or not args["channel"]:
         return json.dumps(

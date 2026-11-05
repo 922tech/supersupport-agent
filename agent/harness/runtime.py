@@ -3,10 +3,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextvars import ContextVar
 
-# Current session for tool calls (set by TurnService per request)
+# Legacy identity ContextVars — prefer harness.turn_scope.TurnScope / active_*.
+# Still mirrored by bind_turn_scope for older call sites.
 current_session_id: ContextVar[str] = ContextVar("current_session_id", default="")
 
-# Durable user id for USER.md / mem0 (set by TurnService per request)
 current_user_id: ContextVar[str] = ContextVar("current_user_id", default="")
 
 # When False, LiveTtsBridge stays silent (text-chat turns).

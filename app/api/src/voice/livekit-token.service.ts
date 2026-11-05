@@ -66,7 +66,11 @@ export class LiveKitTokenService {
     const userId = opts.userId.trim();
     const roomName = sessionId;
     const agentName = this.agentName();
-    const meta = JSON.stringify({ session_id: sessionId, user_id: userId });
+    const meta = JSON.stringify({
+      session_id: sessionId,
+      user_id: userId,
+      approval_mode: "confirm",
+    });
 
     const host = this.apiUrl();
     try {

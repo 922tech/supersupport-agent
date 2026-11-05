@@ -2,10 +2,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from langchain_core.messages import AIMessage, AIMessageChunk, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    AIMessageChunk,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
+
+from harness.hitl import ConfirmationRequired, PendingConfirmation
 
 from harness.config import get_settings
 from harness.judge import AnswerJudge, JudgeVerdict
@@ -13,7 +20,6 @@ from harness.prompts import SYSTEM_PROMPT_NO_TOOLS
 from harness.live_tts import LiveTtsBridge
 from harness.runtime import (
     tts_enabled,
-    current_user_id,
     emit_status,
     emit_token,
     emit_token_clear,
@@ -31,6 +37,7 @@ from harness.repos.checkpoint import CheckpointRepository
 from harness.repos.history import HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
+from harness.enums import CheckpointStatus
 from harness.state import AgentState
 from harness.tools import CORE_TOOLS, get_agent_tools
 
@@ -81,13 +88,79 @@ class SupportAgentGraph:
     def _compile(self):
         builder = StateGraph(AgentState)
         builder.add_node("agent", self._agent_node)
-        builder.add_node("tools", self._tool_node)
+        builder.add_node("tools", self._tools_node)
         builder.add_edge(START, "agent")
         builder.add_conditional_edges(
             "agent", self._route, {"tools": "tools", "end": END}
         )
-        builder.add_edge("tools", "agent")
+        builder.add_conditional_edges(
+            "tools",
+            self._route_after_tools,
+            {"agent": "agent", "end": END},
+        )
         return builder.compile()
+
+    def _route_after_tools(self, state: AgentState) -> str:
+        if state.get("status") == CheckpointStatus.AWAITING_CONFIRMATION:
+            return "end"
+        return "agent"
+
+    def _tools_node(
+        self, state: AgentState, config: RunnableConfig | None = None
+    ) -> dict[str, Any]:
+        """Run tools; on ConfirmationRequired pause the turn (no MCP call yet)."""
+        messages = list(state.get("messages") or [])
+        if not messages:
+            return {}
+        last = messages[-1]
+        if not isinstance(last, AIMessage) or not last.tool_calls:
+            return {}
+
+        tool_by_name = {t.name: t for t in self._tools}
+        tool_messages: list[ToolMessage] = []
+        for tc in last.tool_calls:
+            name = str(tc.get("name") or "")
+            args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            call_id = str(tc.get("id") or "")
+            tool = tool_by_name.get(name)
+            if tool is None:
+                tool_messages.append(
+                    ToolMessage(
+                        content=f'{{"ok": false, "error": "UNKNOWN_TOOL", "name": "{name}"}}',
+                        tool_call_id=call_id or "unknown",
+                        name=name or None,
+                    )
+                )
+                continue
+            try:
+                result = tool.invoke(args)
+            except ConfirmationRequired as exc:
+                pending = exc.pending
+                if not pending.tool_call_id:
+                    pending.tool_call_id = call_id
+                if not pending.call_id:
+                    pending.call_id = call_id
+                return {
+                    "messages": tool_messages,
+                    "status": CheckpointStatus.AWAITING_CONFIRMATION,
+                    "confirmation_id": pending.confirmation_id,
+                    "pending": pending.to_dict(),
+                    "reply": "",
+                }
+            except Exception as exc:  # noqa: BLE001
+                result = f'{{"ok": false, "error": {exc!r}}}'
+            content = result if isinstance(result, str) else str(result)
+            tool_messages.append(
+                ToolMessage(
+                    content=content,
+                    tool_call_id=call_id or "unknown",
+                    name=name or None,
+                )
+            )
+        return {
+            "messages": tool_messages,
+            "status": CheckpointStatus.COMPLETE,
+        }
 
     def _route(self, state: AgentState) -> str:
         msgs = state.get("messages") or []
@@ -103,13 +176,16 @@ class SupportAgentGraph:
     ) -> dict[str, Any]:
         session_id = state["session_id"]
         user_text = state["user_text"]
+        user_id = (state.get("user_id") or "").strip()
 
         # Build F0–F6 once per turn so the left prefix stays byte-stable across
         # ReAct tool rounds; mid-turn only appends working tool messages.
         if not state.get("messages"):
-            ctx_update = self._context.build(session_id, user_text)
-            record_turn_context(ctx_update)
-            merged: AgentState = {**state, **ctx_update}  # type: ignore[misc]
+            ctx_update = self._context.build(
+                session_id, user_text, user_id=user_id
+            )
+            record_turn_context(dict(ctx_update))
+            merged: AgentState = {**state, **ctx_update}
             lc_messages = self._context.to_llm_messages(merged)
             feedback = (state.get("judge_feedback") or "").strip()
             draft = (state.get("previous_draft") or "").strip()
@@ -197,7 +273,10 @@ class SupportAgentGraph:
                 emit_token(delta)
                 tts.feed(delta)
                 streamed = True
-            accumulated = chunk if accumulated is None else accumulated + chunk
+            if accumulated is None:
+                accumulated = chunk
+            else:
+                accumulated = accumulated + chunk  # type: ignore[assignment]
 
         if accumulated is None:
             return AIMessage(content=""), False, tts
@@ -260,13 +339,20 @@ class SupportAgentGraph:
 
 
 
-    def run(self, session_id: str, user_text: str) -> tuple[str, dict[str, Any]]:
+    def run(
+        self,
+        session_id: str,
+        user_text: str,
+        *,
+        user_id: str = "",
+    ) -> tuple[str, dict[str, Any]]:
         """Single ReAct turn. Returns (reply, final state) for outbox persistence."""
         settings = get_settings()
+        uid = (user_id or settings.ltm_user_id or "").strip()
         with langfuse_turn(
             session_id=session_id,
             user_text=user_text,
-            user_id=(current_user_id.get() or settings.ltm_user_id),
+            user_id=uid,
         ) as lf_config:
             round_cfg = dict(lf_config or {})
             if round_cfg:
@@ -274,12 +360,16 @@ class SupportAgentGraph:
             out = self._app.invoke(
                 {
                     "session_id": session_id,
+                    "user_id": uid,
                     "user_text": user_text,
                     "reply": "",
                     "messages": [],
                     "judge_feedback": "",
                     "previous_draft": "",
                     "was_compressed": False,
+                    "status": CheckpointStatus.COMPLETE,
+                    "confirmation_id": "",
+                    "pending": {},
                 },
                 config=round_cfg or None,
             )
@@ -305,17 +395,76 @@ class SupportAgentGraph:
             #     if verdict.approved: return reply
             #     ... retry / fallback_no_tools ...
 
+    def continue_after_tool_result(
+        self,
+        *,
+        session_id: str,
+        user_text: str,
+        user_id: str,
+        turn_modules: dict[str, Any],
+        messages: list[Any],
+        tool_message: ToolMessage,
+    ) -> tuple[str, dict[str, Any]]:
+        """Resume ReAct after HITL approve/reject ToolMessage is appended."""
+        settings = get_settings()
+        uid = (user_id or settings.ltm_user_id or "").strip()
+        with langfuse_turn(
+            session_id=session_id,
+            user_text=user_text,
+            user_id=uid,
+        ) as lf_config:
+            round_cfg = dict(lf_config or {})
+            if round_cfg:
+                round_cfg["run_name"] = "react-resume"
+            inv: dict[str, Any] = {
+                "session_id": session_id,
+                "user_id": uid,
+                "user_text": user_text,
+                "reply": "",
+                "messages": list(messages or []) + [tool_message],
+                "judge_feedback": "",
+                "previous_draft": "",
+                "was_compressed": bool(turn_modules.get("was_compressed")),
+                "status": CheckpointStatus.COMPLETE,
+                "confirmation_id": "",
+                "pending": {},
+            }
+            for k in (
+                "system",
+                "user_md",
+                "agent_md",
+                "ltm",
+                "start_turns",
+                "compressed",
+                "middle_turns",
+                "tail_turns",
+                "datetime_line",
+            ):
+                if k in turn_modules:
+                    inv[k] = turn_modules[k]
+            out = self._app.invoke(inv, config=round_cfg or None)
+            reply = (out.get("reply") or "").strip()
+            if not reply:
+                for m in reversed(out.get("messages") or []):
+                    if isinstance(m, AIMessage) and not m.tool_calls:
+                        c = m.content
+                        reply = c.strip() if isinstance(c, str) else str(c)
+                        break
+            set_turn_output(lf_config, reply=reply)
+            return reply, dict(out or {})
+
     def _fallback_no_tools(
         self,
         *,
         session_id: str,
         user_text: str,
+        user_id: str = "",
         draft_reply: str,
         verdict: JudgeVerdict,
         config: RunnableConfig | None,
     ) -> str:
         """Same SuperSupport role, no tools: answer from current context after judge reject."""
-        ctx = self._context.build(session_id, user_text)
+        ctx = self._context.build(session_id, user_text, user_id=user_id)
         ctx["system"] = SYSTEM_PROMPT_NO_TOOLS
         merged = {
             **ctx,

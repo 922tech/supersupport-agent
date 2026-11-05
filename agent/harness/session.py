@@ -1,0 +1,436 @@
+"""Modality-agnostic session: context, tools, outbox workers. No graph / LiveKit."""
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+
+from harness.checkpoint_worker import CheckpointJob, CheckpointPersistWorker
+from harness.clients import (
+    get_checkpoint_repo,
+    get_history_repo,
+    get_ltm_repo,
+    get_memory_repo,
+)
+from harness.config import get_settings
+from harness.enums import ApprovalMode, CheckpointStatus
+from harness.state import (
+    AgentState,
+    checkpoint_doc,
+    floors_of,
+)
+from harness.hitl import PendingConfirmation
+from harness.context import ContextManager
+from harness.history_worker import HistoryJob, HistoryPersistWorker, HistoryRow
+from harness.ltm_worker import LtmJob, LtmUpdateWorker
+from harness.repos.checkpoint import CheckpointRepository
+from harness.repos.history import HistoryRepository
+from harness.repos.ltm import LongTermMemoryRepository
+from harness.repos.memory import SessionMemoryRepository
+
+logger = logging.getLogger(__name__)
+
+
+class HarnessSession:
+    """Shared repos + workers + context + commit. Used by TurnService and LiveKit."""
+
+    def __init__(
+        self,
+        history: HistoryRepository | None = None,
+        memory: SessionMemoryRepository | None = None,
+        ltm: LongTermMemoryRepository | None = None,
+        checkpoint: CheckpointRepository | None = None,
+        history_worker: HistoryPersistWorker | None = None,
+        ltm_worker: LtmUpdateWorker | None = None,
+        checkpoint_worker: CheckpointPersistWorker | None = None,
+        system_prompt: str | None = None,
+    ) -> None:
+        self.history = history or get_history_repo()
+        self.memory = memory or get_memory_repo()
+        self.ltm = ltm if ltm is not None else get_ltm_repo()
+        self.checkpoint = checkpoint or get_checkpoint_repo()
+        self.history_worker = history_worker or HistoryPersistWorker(self.history)
+        self.ltm_worker = ltm_worker or LtmUpdateWorker(self.ltm)
+        self.checkpoint_worker = checkpoint_worker or CheckpointPersistWorker(
+            self.checkpoint
+        )
+        self._settings = get_settings()
+        self.context = ContextManager(
+            self.history,
+            self.memory,
+            self.ltm,
+            checkpoint_repo=self.checkpoint,
+            system_prompt=system_prompt,
+        )
+
+    def ensure_ready(self) -> None:
+        """Indexes + outbox workers (no graph / mem0 heavy init)."""
+        self.history.ensure_ready()
+        self.checkpoint.ensure_ready()
+        self.history_worker.start()
+        self.ltm_worker.start()
+        self.checkpoint_worker.start()
+
+    def list_history(self, session_id: str):
+        sid = (session_id or "").strip()
+        if not sid:
+            return []
+        return self.history.list_session(sid)
+
+    def voice_instructions(
+        self,
+        session_id: str,
+        user_text: str = "",
+        *,
+        user_id: str = "",
+        system_prompt: str | None = None,
+        max_chars: int | None = None,
+        include_roof: bool = False,
+    ) -> str:
+        return self.context.to_voice_instructions(
+            session_id,
+            user_text,
+            user_id=user_id,
+            system_prompt=system_prompt,
+            max_chars=max_chars,
+            include_roof=include_roof,
+        )
+
+    def invoke_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        session_id: str = "",
+        user_id: str = "",
+        approval_mode: ApprovalMode | str | None = None,
+        turn_scope: Any | None = None,
+    ) -> str:
+        from harness.tool_api import invoke_tool
+
+        return invoke_tool(
+            name,
+            arguments,
+            session_id=session_id,
+            user_id=user_id,
+            approval_mode=approval_mode,
+            turn_scope=turn_scope,
+        )
+
+    def commit_turn(
+        self,
+        session_id: str,
+        *,
+        user_id: str = "",
+        user_text: str = "",
+        assistant_text: str = "",
+        tool_rows: list[dict[str, Any]] | None = None,
+        messages: list[Any] | None = None,
+        reply: str | None = None,
+        turn_out: dict[str, Any] | None = None,
+        interrupted: bool = False,
+    ) -> None:
+        """Outbox history (+ checkpoint when turn_out set) + LTM for a finished turn."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return
+        user_text = (user_text or "").strip()
+        assistant_text = (assistant_text or "").strip()
+        reply_text = (reply if reply is not None else assistant_text) or ""
+
+        if messages is not None:
+            rows = self.rows_from_turn(user_text, messages, reply_text)
+        else:
+            rows = self.rows_from_tool_trail(
+                user_text,
+                tool_rows,
+                assistant_text,
+                interrupted=interrupted,
+            )
+
+        if rows:
+            self.history_worker.enqueue(HistoryJob(session_id=sid, rows=rows))
+
+        if turn_out is not None:
+            snap = self.checkpoint_snapshot(
+                sid,
+                user_text,
+                reply_text,
+                turn_out,
+                user_id=user_id,
+                status=CheckpointStatus.COMPLETE,
+            )
+            self.checkpoint_worker.enqueue(
+                CheckpointJob(session_id=sid, snapshot=snap)
+            )
+
+        if not interrupted and user_text and reply_text:
+            self.enqueue_ltm(
+                sid,
+                user_id,
+                [
+                    {"role": "user", "content": user_text},
+                    {"role": "assistant", "content": reply_text},
+                ],
+                interrupted=interrupted,
+            )
+
+    def checkpoint_snapshot(
+        self,
+        session_id: str,
+        user_text: str,
+        reply: str,
+        turn_out: dict[str, Any],
+        *,
+        user_id: str = "",
+        approval_mode: str = "",
+        status: str | CheckpointStatus = CheckpointStatus.COMPLETE,
+        confirmation_id: str = "",
+        pending: dict[str, Any] | None = None,
+        messages_json: str = "",
+    ) -> dict[str, Any]:
+        """Build an OpenSearch checkpoint doc from AgentState-shaped turn_out."""
+        try:
+            turn_index = self.history.next_turn_index(session_id)
+        except Exception:  # noqa: BLE001
+            turn_index = 0
+        state: AgentState = {
+            **floors_of(turn_out),
+            "session_id": session_id,
+            "user_id": user_id or str(turn_out.get("user_id") or ""),
+            "user_text": user_text,
+            "reply": reply or "",
+            "approval_mode": approval_mode
+            or str(turn_out.get("approval_mode") or ""),
+            "confirmation_id": confirmation_id
+            or str(turn_out.get("confirmation_id") or ""),
+            "pending": pending
+            if pending is not None
+            else (turn_out.get("pending") or {}),
+            "messages_json": messages_json
+            or str(turn_out.get("messages_json") or ""),
+            "was_compressed": bool(turn_out.get("was_compressed")),
+            "turn_index": turn_index,
+        }
+        return checkpoint_doc(state, turn_index=turn_index, status=status)
+
+    @staticmethod
+    def rows_from_turn(
+        user_text: str,
+        messages: list[Any],
+        reply: str,
+    ) -> list[HistoryRow]:
+        """Project ReAct messages into durable history rows (full tool bodies)."""
+        rows: list[HistoryRow] = [HistoryRow(role="user", content=user_text)]
+        saw_final_assistant = False
+        for m in messages or []:
+            if not isinstance(m, BaseMessage):
+                continue
+            if isinstance(m, HumanMessage):
+                continue
+            if isinstance(m, ToolMessage):
+                content = m.content if isinstance(m.content, str) else str(m.content)
+                rows.append(
+                    HistoryRow(
+                        role="tool",
+                        content=content,
+                        tool_name=getattr(m, "name", "") or "",
+                        tool_call_id=getattr(m, "tool_call_id", "") or "",
+                    )
+                )
+                continue
+            if isinstance(m, AIMessage):
+                tool_calls = list(m.tool_calls or [])
+                content = (
+                    m.content if isinstance(m.content, str) else str(m.content or "")
+                )
+                if tool_calls:
+                    serializable = []
+                    for tc in tool_calls:
+                        if isinstance(tc, dict):
+                            serializable.append(tc)
+                        else:
+                            serializable.append(
+                                {
+                                    "id": getattr(tc, "id", "") or "",
+                                    "name": getattr(tc, "name", "") or "",
+                                    "args": getattr(tc, "args", {}) or {},
+                                    "type": getattr(tc, "type", "tool_call")
+                                    or "tool_call",
+                                }
+                            )
+                    rows.append(
+                        HistoryRow(
+                            role="assistant",
+                            content=content or "",
+                            tool_calls_json=json.dumps(
+                                serializable, ensure_ascii=False
+                            ),
+                        )
+                    )
+                else:
+                    text = (content or "").strip() or (reply or "")
+                    if text:
+                        rows.append(HistoryRow(role="assistant", content=text))
+                        saw_final_assistant = True
+        if not saw_final_assistant and (reply or "").strip():
+            rows.append(HistoryRow(role="assistant", content=reply.strip()))
+        return rows
+
+    @staticmethod
+    def rows_from_tool_trail(
+        user_text: str,
+        tool_rows: list[dict[str, Any]] | None,
+        assistant_text: str,
+        *,
+        interrupted: bool,
+    ) -> list[HistoryRow]:
+        """Live / Realtime path: user + optional tool trail + assistant."""
+        rows: list[HistoryRow] = []
+        if user_text:
+            rows.append(HistoryRow(role="user", content=user_text))
+        if interrupted:
+            return rows
+        for tr in tool_rows or []:
+            rows.append(
+                HistoryRow(
+                    role="tool",
+                    content=str(tr.get("content") or tr.get("output") or ""),
+                    tool_name=str(tr.get("name") or ""),
+                    tool_call_id=str(tr.get("call_id") or ""),
+                )
+            )
+        at = (assistant_text or "").strip()
+        if at:
+            rows.append(HistoryRow(role="assistant", content=at))
+        return rows
+
+    def enqueue_ltm(
+        self,
+        session_id: str,
+        user_id: str,
+        turn_messages: list[dict[str, str]],
+        *,
+        interrupted: bool,
+    ) -> None:
+        _ = max(1, int(self._settings.ltm_every_n_turns))
+        job = LtmJob(
+            user_id=user_id or self._settings.ltm_user_id,
+            session_id=session_id,
+            messages=list(turn_messages),
+        )
+        if interrupted:
+            logger.info(
+                "LTM enqueue after interrupted prior turn session=%s", session_id
+            )
+        self.ltm_worker.enqueue(job)
+
+
+    def begin_confirmation(
+        self,
+        session_id: str,
+        *,
+        user_id: str,
+        user_text: str,
+        pending: PendingConfirmation,
+        turn_out: dict[str, Any],
+        messages: list[Any],
+        approval_mode: ApprovalMode | str = ApprovalMode.CONFIRM,
+    ) -> str:
+        """Sync append awaiting_confirmation checkpoint (resume must not race outbox)."""
+        from langchain_core.messages import messages_to_dict
+
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id required")
+        try:
+            messages_json = json.dumps(
+                messages_to_dict(list(messages or [])), ensure_ascii=False
+            )
+        except Exception:  # noqa: BLE001
+            messages_json = "[]"
+        snap = self.checkpoint_snapshot(
+            sid,
+            user_text,
+            "",
+            turn_out,
+            user_id=user_id,
+            approval_mode=str(approval_mode),
+            status=CheckpointStatus.AWAITING_CONFIRMATION,
+            confirmation_id=pending.confirmation_id,
+            pending=pending.to_dict(),
+            messages_json=messages_json,
+        )
+        return self.checkpoint.append(sid, snap)
+
+    def supersede_if_pending(self, session_id: str) -> bool:
+        """If latest checkpoint is awaiting_confirmation, mark superseded. Returns True if did."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return False
+        latest = self.checkpoint.get_latest(sid)
+        if not latest or (latest.get("status") or "") != str(
+            CheckpointStatus.AWAITING_CONFIRMATION
+        ):
+            return False
+        snap = dict(latest)
+        snap["status"] = str(CheckpointStatus.SUPERSEDED)
+        self.checkpoint.append(sid, snap)
+        return True
+
+    def get_pending_confirmation(
+        self, session_id: str, confirmation_id: str
+    ) -> tuple[dict[str, Any], PendingConfirmation] | None:
+        sid = (session_id or "").strip()
+        cid = (confirmation_id or "").strip()
+        if not sid or not cid:
+            return None
+        latest = self.checkpoint.get_latest(sid)
+        if not latest or (latest.get("status") or "") != str(
+            CheckpointStatus.AWAITING_CONFIRMATION
+        ):
+            return None
+        if str(latest.get("confirmation_id") or "") != cid:
+            return None
+        pending = PendingConfirmation.from_dict(latest.get("pending") or {})
+        if pending is None or not pending.tool_name:
+            return None
+        return latest, pending
+
+    def resolve_confirmation_checkpoint(
+        self,
+        session_id: str,
+        *,
+        base: dict[str, Any],
+        status: str | CheckpointStatus,
+        reply: str = "",
+        turn_out: dict[str, Any] | None = None,
+    ) -> None:
+        snap = self.checkpoint_snapshot(
+            session_id,
+            str(base.get("user_text") or ""),
+            reply,
+            turn_out or base,
+            user_id=str(base.get("user_id") or ""),
+            approval_mode=str(base.get("approval_mode") or ""),
+            status=status,
+            confirmation_id=str(base.get("confirmation_id") or ""),
+            pending={},
+            messages_json="",
+        )
+        self.checkpoint_worker.enqueue(
+            CheckpointJob(session_id=session_id, snapshot=snap)
+        )
+
+
+_session: HarnessSession | None = None
+
+
+def get_harness_session() -> HarnessSession:
+    global _session
+    if _session is None:
+        _session = HarnessSession()
+    return _session

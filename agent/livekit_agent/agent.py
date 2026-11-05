@@ -35,18 +35,9 @@ from livekit.agents import (  # noqa: E402
 )
 from livekit.plugins import openai  # noqa: E402
 
-from harness.clients import (  # noqa: E402
-    get_checkpoint_repo,
-    get_history_repo,
-    get_ltm_repo,
-    get_memory_repo,
-)
-from harness.config import get_settings  # noqa: E402
-from harness.context import ContextManager  # noqa: E402
-from harness.history_worker import HistoryJob, HistoryPersistWorker, HistoryRow  # noqa: E402
-from harness.ltm_worker import LtmJob, LtmUpdateWorker  # noqa: E402
-from harness.runtime import current_session_id, current_user_id  # noqa: E402
-from harness.tool_api import invoke_tool, list_openai_tools  # noqa: E402
+from harness.session import HarnessSession, get_harness_session  # noqa: E402
+from harness.tool_api import list_openai_tools  # noqa: E402
+from harness.turn_scope import make_turn_scope  # noqa: E402
 
 logger = logging.getLogger("supersupport.livekit")
 
@@ -87,17 +78,19 @@ def _make_livekit_tools() -> list:
                 ud = _session_userdata(context.session)
                 sid = str(ud.get("session_id") or "")
                 uid = str(ud.get("user_id") or "")
+                mode = str(ud.get("approval_mode") or "")
                 trail = ud.setdefault("_tool_trail", [])
                 if not isinstance(trail, list):
                     trail = []
                     ud["_tool_trail"] = trail
                 args = raw_arguments if isinstance(raw_arguments, dict) else {}
                 try:
-                    out = invoke_tool(
+                    out = get_harness_session().invoke_tool(
                         tool_name,
                         {k: v for k, v in args.items()},
                         session_id=sid,
                         user_id=uid,
+                        approval_mode=mode or None,
                     )
                 except Exception as exc:  # noqa: BLE001
                     out = json.dumps({"ok": False, "error": str(exc)})
@@ -121,22 +114,13 @@ def _make_livekit_tools() -> list:
 
 
 class SuperSupportAgent(Agent):
-    def __init__(self) -> None:
+    def __init__(self, session: HarnessSession | None = None) -> None:
         super().__init__(
             instructions=LIVE_INSTRUCTIONS,
             tools=_make_livekit_tools(),
         )
-        history = get_history_repo()
-        self._history_worker = HistoryPersistWorker(history)
-        self._ltm_worker = LtmUpdateWorker(get_ltm_repo())
-        self._context = ContextManager(
-            history,
-            get_memory_repo(),
-            get_ltm_repo(),
-            checkpoint_repo=get_checkpoint_repo(),
-        )
-        self._history_worker.start()
-        self._ltm_worker.start()
+        self._session = session or get_harness_session()
+        self._session.ensure_ready()
         self._turn_user = ""
         self._interrupted = False
         self._committed_for_turn = False
@@ -145,37 +129,33 @@ class SuperSupportAgent(Agent):
         ud = _session_userdata(self.session)
         return str(ud.get("session_id") or ""), str(ud.get("user_id") or "")
 
-    def _context_block(self) -> str:
+    def _turn_scope(self):
         sid, uid = self._ids()
-        tok_s = current_session_id.set(sid)
-        tok_u = current_user_id.set(uid)
+        ud = _session_userdata(self.session)
+        mode = str(ud.get("approval_mode") or "")
+        return make_turn_scope(
+            session_id=sid or "live",
+            user_id=uid,
+            approval_mode=mode or None,
+        )
+
+    def _voice_instructions(self) -> str:
+        """Same floors as /v1/turn, flattened for Realtime instructions."""
         try:
-            ctx = self._context.build(sid or "live", self._turn_user or "")
+            scope = self._turn_scope()
+            return self._session.voice_instructions(
+                scope.session_id or "live",
+                self._turn_user or "",
+                user_id=scope.user_id,
+                system_prompt=LIVE_INSTRUCTIONS,
+                include_roof=False,
+            )
         except Exception:  # noqa: BLE001
             logger.exception("context build failed")
-            return ""
-        finally:
-            current_user_id.reset(tok_u)
-            current_session_id.reset(tok_s)
-        parts = []
-        user_md = (ctx.get("user_md") or "").strip()
-        agent_md = (ctx.get("agent_md") or "").strip()
-        parts.append("[USER.md]\n" + (user_md or "(empty)"))
-        parts.append("[AGENT.md]\n" + (agent_md or "(empty)"))
-        ltm = (ctx.get("ltm") or "").strip()
-        if ltm:
-            parts.append("[Long-term memory]\n" + ltm[:1500])
-        compressed = (ctx.get("compressed") or "").strip()
-        if compressed:
-            parts.append("[Compressed middle]\n" + compressed[:1200])
-        return "\n\n".join(parts)
+            return LIVE_INSTRUCTIONS
 
     async def on_enter(self) -> None:
-        block = self._context_block()
-        if block:
-            await self.update_instructions(
-                LIVE_INSTRUCTIONS + "\n\nSession context:\n" + block
-            )
+        await self.update_instructions(self._voice_instructions())
         await self.session.generate_reply(
             instructions="Greet briefly and offer to help with ClientServe.ai support."
         )
@@ -201,13 +181,28 @@ class SuperSupportAgent(Agent):
         ud = _session_userdata(self.session)
         ud["_tool_trail"] = []
 
-        block = self._context_block()
-        if block:
-            await self.update_instructions(
-                LIVE_INSTRUCTIONS + "\n\nSession context:\n" + block
-            )
+        await self.update_instructions(self._voice_instructions())
 
-    def commit_history(self, assistant_text: str, *, interrupted: bool) -> None:
+    def on_assistant_item(self, text: str) -> None:
+        """LiveKit conversation_item_added (assistant) → persist finished turn."""
+        if self._interrupted:
+            return
+        body = (text or "").strip()
+        if not body:
+            return
+        self._commit_history(body, interrupted=False)
+
+    def on_barge_in(self) -> None:
+        """speaking → listening while a user turn is open → treat as interrupt."""
+        if self._turn_user:
+            self._interrupted = True
+
+    def on_session_close(self) -> None:
+        """Flush user-only history if the session ends mid-turn."""
+        if self._turn_user and not self._committed_for_turn:
+            self._commit_history("", interrupted=True)
+
+    def _commit_history(self, assistant_text: str, *, interrupted: bool) -> None:
         if self._committed_for_turn and not interrupted:
             return
         sid, uid = self._ids()
@@ -215,38 +210,14 @@ class SuperSupportAgent(Agent):
             return
         ud = _session_userdata(self.session)
         trail = ud.get("_tool_trail") or []
-        rows: list[HistoryRow] = []
-        if self._turn_user:
-            rows.append(HistoryRow(role="user", content=self._turn_user))
-        if not interrupted:
-            for tr in trail:
-                rows.append(
-                    HistoryRow(
-                        role="tool",
-                        content=str(tr.get("content") or ""),
-                        tool_name=str(tr.get("name") or ""),
-                        tool_call_id=str(tr.get("call_id") or ""),
-                    )
-                )
-            at = (assistant_text or "").strip()
-            if at:
-                rows.append(HistoryRow(role="assistant", content=at))
-        elif self._turn_user:
-            # interrupt: user-only row already queued above
-            pass
-        if rows:
-            self._history_worker.enqueue(HistoryJob(session_id=sid, rows=rows))
-        if not interrupted and self._turn_user and assistant_text:
-            self._ltm_worker.enqueue(
-                LtmJob(
-                    user_id=uid or get_settings().ltm_user_id,
-                    session_id=sid,
-                    messages=[
-                        {"role": "user", "content": self._turn_user},
-                        {"role": "assistant", "content": assistant_text},
-                    ],
-                )
-            )
+        self._session.commit_turn(
+            sid,
+            user_id=uid,
+            user_text=self._turn_user,
+            assistant_text=assistant_text or "",
+            tool_rows=list(trail) if isinstance(trail, list) else [],
+            interrupted=interrupted,
+        )
         self._committed_for_turn = True
         self._turn_user = ""
         ud["_tool_trail"] = []
@@ -257,10 +228,12 @@ def _parse_room_meta(ctx: JobContext) -> dict[str, Any]:
     room = ctx.room
     sid = (room.name or "").strip()
     uid = ""
+    mode = ""
     for p in room.remote_participants.values():
         attrs = getattr(p, "attributes", None) or {}
         if isinstance(attrs, dict):
             uid = str(attrs.get("user_id") or attrs.get("userId") or uid)
+            mode = str(attrs.get("approval_mode") or attrs.get("approvalMode") or mode)
             if attrs.get("session_id") or attrs.get("sessionId"):
                 sid = str(attrs.get("session_id") or attrs.get("sessionId"))
         meta = getattr(p, "metadata", None) or ""
@@ -269,6 +242,7 @@ def _parse_room_meta(ctx: JobContext) -> dict[str, Any]:
                 data = json.loads(meta)
                 sid = str(data.get("session_id") or sid)
                 uid = str(data.get("user_id") or uid)
+                mode = str(data.get("approval_mode") or mode)
             except Exception:  # noqa: BLE001
                 pass
         if uid:
@@ -290,7 +264,12 @@ def _parse_room_meta(ctx: JobContext) -> dict[str, Any]:
             uid = str(data.get("user_id") or uid)
         except Exception:  # noqa: BLE001
             pass
-    return {"session_id": sid, "user_id": uid, "_tool_trail": []}
+    return {
+        "session_id": sid,
+        "user_id": uid,
+        "approval_mode": mode,
+        "_tool_trail": [],
+    }
 
 
 server = AgentServer()
@@ -334,21 +313,19 @@ async def entrypoint(ctx: JobContext) -> None:
             text = text() or ""
         if not text and getattr(item, "content", None):
             text = str(item.content)
-        if text and not agent._interrupted:
-            agent.commit_history(str(text), interrupted=False)
+        if text:
+            agent.on_assistant_item(str(text))
 
     @session.on("agent_state_changed")
     def _on_agent_state(ev) -> None:  # noqa: ANN001
         old = str(getattr(ev, "old_state", None) or "")
         new = str(getattr(ev, "new_state", None) or "")
-        # speaking -> listening without a commit often means barge-in
-        if old == "speaking" and new == "listening" and agent._turn_user:
-            agent._interrupted = True
+        if old == "speaking" and new == "listening":
+            agent.on_barge_in()
 
     @session.on("close")
     def _on_close(ev) -> None:  # noqa: ANN001
-        if agent._turn_user and not agent._committed_for_turn:
-            agent.commit_history("", interrupted=True)
+        agent.on_session_close()
 
     await session.start(
         room=ctx.room,

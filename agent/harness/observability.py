@@ -149,7 +149,7 @@ def make_langfuse_handler(
             except Exception:  # noqa: BLE001
                 preview = ""
             self._log("llm_end", "ChatModel", preview)
-            out = super().on_chat_model_end(
+            out = super().on_chat_model_end(  # type: ignore[misc]
                 response,
                 run_id=run_id,
                 parent_run_id=parent_run_id,
