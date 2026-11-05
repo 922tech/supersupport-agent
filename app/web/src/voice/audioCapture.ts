@@ -27,7 +27,11 @@ function resampleTo16k(input: Float32Array, inputRate: number): Float32Array {
 }
 
 function int16ToArrayBuffer(pcm: Int16Array): ArrayBuffer {
-  return pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength)
+  // TypedArray.buffer may be ArrayBuffer | SharedArrayBuffer in lib.dom; copy out.
+  const src = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)
+  const out = new ArrayBuffer(src.byteLength)
+  new Uint8Array(out).set(src)
+  return out
 }
 
 export class AudioCapture {

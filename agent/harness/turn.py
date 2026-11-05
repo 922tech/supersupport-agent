@@ -18,6 +18,7 @@ from harness.repos.checkpoint import CheckpointRepository
 from harness.repos.history import HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.runtime import (
+    tts_enabled,
     audio_abort_emitter,
     audio_chunk_emitter,
     audio_end_emitter,
@@ -94,6 +95,7 @@ class TurnService:
         *,
         user_id: str | None = None,
         interrupted: bool = False,
+        speak: bool = True,
         on_status=None,
         on_token=None,
         on_token_clear=None,
@@ -118,6 +120,7 @@ class TurnService:
         achunk = audio_chunk_emitter.set(on_audio_chunk)
         aend = audio_end_emitter.set(on_audio_end)
         aabort = audio_abort_emitter.set(on_audio_abort)
+        speak_token = tts_enabled.set(bool(speak))
         try:
             reply, turn_out = self._graph.run(sid, user_text)
 
@@ -143,6 +146,7 @@ class TurnService:
             )
             return reply, sid
         finally:
+            tts_enabled.reset(speak_token)
             audio_abort_emitter.reset(aabort)
             audio_end_emitter.reset(aend)
             audio_chunk_emitter.reset(achunk)
@@ -284,6 +288,7 @@ def handle_turn(
     *,
     user_id: str | None = None,
     interrupted: bool = False,
+    speak: bool = True,
     on_status=None,
     on_token=None,
     on_token_clear=None,
@@ -297,6 +302,7 @@ def handle_turn(
         session_id,
         user_id=user_id,
         interrupted=interrupted,
+        speak=speak,
         on_status=on_status,
         on_token=on_token,
         on_token_clear=on_token_clear,

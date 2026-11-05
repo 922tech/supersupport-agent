@@ -1,0 +1,22 @@
+# Used as repo-root .dockerignore for deploy/Dockerfile.app context (..)
+**/.venv
+**/node_modules
+**/__pycache__
+**/.git
+**/brag-output
+**/data/sessions
+agent/data/sessions
+agent/data/mem0_history.db
+deploy/backups/**
+!**/.gitkeep
+app/web/dist
+app/api/dist
+**/*.pyc
+**/.env
+agent/.env
+app/api/.env
+app/web/dev-jwts.txt
+
+# KB ingest binary (~95MB) — not used in the deployed app image
+agent/bin/
+**/title_chunker

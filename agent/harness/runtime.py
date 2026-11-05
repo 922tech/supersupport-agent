@@ -9,6 +9,9 @@ current_session_id: ContextVar[str] = ContextVar("current_session_id", default="
 # Durable user id for USER.md / mem0 (set by TurnService per request)
 current_user_id: ContextVar[str] = ContextVar("current_user_id", default="")
 
+# When False, LiveTtsBridge stays silent (text-chat turns).
+tts_enabled: ContextVar[bool] = ContextVar("tts_enabled", default=True)
+
 # Optional per-turn status callback (short user-facing wait lines)
 StatusEmitter = Callable[[str], None]
 status_emitter: ContextVar[StatusEmitter | None] = ContextVar(

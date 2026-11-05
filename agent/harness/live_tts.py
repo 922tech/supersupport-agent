@@ -44,7 +44,8 @@ class _TtsJob:
 class LiveTtsBridge:
     """Feed token deltas; prefetch TTS for upcoming sentences; emit PCM in order."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, enabled: bool = True) -> None:
+        self._enabled = enabled
         self._buf = ""
         self._q: queue.Queue[str | None] = queue.Queue()
         self._thread: threading.Thread | None = None
@@ -60,7 +61,7 @@ class LiveTtsBridge:
         return self._emitted_audio
 
     def feed(self, delta: str) -> None:
-        if self._abort.is_set() or not delta:
+        if not self._enabled or self._abort.is_set() or not delta:
             return
         self._buf += delta
         sentences, self._buf = split_speakable(self._buf)
@@ -69,7 +70,7 @@ class LiveTtsBridge:
 
     def flush(self) -> None:
         """End of successful answer — speak remainder and wait for TTS drain."""
-        if self._abort.is_set():
+        if not self._enabled or self._abort.is_set():
             return
         rem = self._buf.strip()
         self._buf = ""
@@ -82,6 +83,8 @@ class LiveTtsBridge:
 
     def cancel(self) -> None:
         """Tool-call / discard path — stop speaking and tell the client."""
+        if not self._enabled:
+            return
         self._abort.set()
         self._buf = ""
         try:

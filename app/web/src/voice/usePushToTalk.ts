@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { AudioCapture } from "./audioCapture"
 import { AudioPlayback } from "./audioPlayback"
-import { authHeaders, getAuthToken, voiceWsUrl } from "./authToken"
+import { authHeaders, ensureAuthToken, getAuthToken, voiceWsUrl } from "./authToken"
 import {
   type ChatSession,
   createOrTouchSession,
@@ -45,11 +45,11 @@ type ServerMsg = {
 
 const WS_URL =
   import.meta.env.VITE_VOICE_WS_URL ??
-  `${location.protocol === "https:" ? "wss" : "ws"}://${location.hostname}:3002/voice`
+  `${location.protocol === "https:" ? "wss" : "ws"}://${location.hostname}:3003/voice`
 
 const API_BASE =
   import.meta.env.VITE_VOICE_API_URL ??
-  `${location.protocol}//${location.hostname}:3002`
+  `${location.protocol}//${location.hostname}:3003`
 
 function localId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -290,8 +290,8 @@ export function usePushToTalk() {
 
   const connect = useCallback(() => {
     if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) return
-    if (!getAuthToken()) {
-      setError("Missing JWT — set localStorage access_token (or VITE_JWT)")
+    if (!ensureAuthToken()) {
+      setError("Missing JWT — paste a token when prompted")
       setStatus("error")
       return
     }
@@ -587,6 +587,54 @@ export function usePushToTalk() {
     }
   }, [])
 
+  const sendText = useCallback(
+    (raw: string) => {
+      const text = (raw || "").trim()
+      const ws = wsRef.current
+      if (!text || !ws || ws.readyState !== WebSocket.OPEN) return
+      if (
+        status === "listening" ||
+        status === "transcribing" ||
+        status === "thinking" ||
+        status === "speaking"
+      ) {
+        return
+      }
+      void playbackRef.current.stop()
+      setError(null)
+      setLiveStatus("")
+      setPendingTranscript(text)
+      const uid = pendingUserIdRef.current ?? localId("user")
+      pendingUserIdRef.current = uid
+      pendingAssistantIdRef.current = null
+      setMessages((prev) => {
+        const idx = prev.findIndex((m) => m.id === uid)
+        const entry: ChatMessage = {
+          id: uid,
+          role: "user",
+          content: text,
+          pending: true,
+        }
+        if (idx >= 0) {
+          const copy = prev.slice()
+          copy[idx] = entry
+          return copy
+        }
+        return [...prev, entry]
+      })
+      const sid = sessionRef.current
+      if (sid) {
+        const short = text.length > 40 ? text.slice(0, 40) + "…" : text
+        void updateSession(sid, short)
+          .then(() => refreshSessions())
+          .catch(() => undefined)
+      }
+      setStatus("thinking")
+      ws.send(JSON.stringify({ type: "turn.text", text }))
+    },
+    [status, refreshSessions],
+  )
+
   return {
     status,
     messages,
@@ -603,6 +651,7 @@ export function usePushToTalk() {
     disconnect,
     press,
     release,
+    sendText,
     stop,
     connected: status !== "idle" && status !== "connecting",
     canStop:

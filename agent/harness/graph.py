@@ -12,6 +12,7 @@ from harness.judge import AnswerJudge, JudgeVerdict
 from harness.prompts import SYSTEM_PROMPT_NO_TOOLS
 from harness.live_tts import LiveTtsBridge
 from harness.runtime import (
+    tts_enabled,
     current_user_id,
     emit_status,
     emit_token,
@@ -179,7 +180,7 @@ class SupportAgentGraph:
         """Stream tokens + sentence TTS; return AIMessage for graph routing."""
         accumulated: AIMessageChunk | None = None
         streamed = False
-        tts = LiveTtsBridge()
+        tts = LiveTtsBridge(enabled=bool(tts_enabled.get()))
         for chunk in self._llm.stream(lc_messages, config=config):
             if not isinstance(chunk, AIMessageChunk):
                 # Fallback: treat as a full message (non-streaming providers).

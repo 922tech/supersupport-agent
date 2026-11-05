@@ -5,7 +5,7 @@ import { authHeaders, getAuthToken } from "../voice/authToken"
 
 const API_BASE =
   import.meta.env.VITE_VOICE_API_URL ??
-  `${location.protocol}//${location.hostname}:3002`
+  `${location.protocol}//${location.hostname}:3003`
 
 type IntroCall = {
   id: string

@@ -1,0 +1,25 @@
+# Self-hosted LiveKit Server (open-source). Single-node; no Redis required.
+# API keys come from compose `--keys` / .env (LIVEKIT_API_KEY / LIVEKIT_API_SECRET),
+# not from this file — keep secrets out of git.
+#
+# Docs: https://docs.livekit.io/home/self-hosting/deployment/
+
+port: 7880
+bind_addresses:
+  - ""
+
+rtc:
+  tcp_port: 7881
+  # Single UDP port is friendlier for Docker port publishing than a wide range.
+  udp_port: 7882
+  # true: advertise public/external IP (typical VPS). For browser-on-same-host
+  # only, set false and optionally node_ip: 127.0.0.1
+  use_external_ip: true
+
+room:
+  empty_timeout: 300
+  departure_timeout: 20
+
+logging:
+  level: info
+  json: false

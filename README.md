@@ -21,3 +21,6 @@ data/       scraped site content for KB
 - Session memory: `USER.md` / `AGENT.md` via `memory_edit` / `memory_read` in `agent/harness/tools.py`.
 - Context budgets: `agent/harness/context.py` + `config.py`.
 - Honcho LTM: deferred.
+eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyX2lkIjoidXNlci1lcmluIiwibmFtZSI6IkVyaW4iLCJz
+  dWIiOiJ1c2VyLWVyaW4iLCJpYXQiOjE3OTMxMDQ2NDgsImV4cCI6MTgyNDY0MDY0OH0.WfjhS
+  P8VIzJ2Sav8VfGe8PFM3NGkxdtNgQ2fCY2qtno

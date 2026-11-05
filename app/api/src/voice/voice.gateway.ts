@@ -248,12 +248,18 @@ export class VoiceGateway implements OnGatewayConnection {
       return;
     }
 
-    let msg: { type?: string; format?: string; sessionId?: string };
+    let msg: {
+      type?: string;
+      format?: string;
+      sessionId?: string;
+      text?: string;
+    };
     try {
       msg = JSON.parse(data.toString()) as {
         type?: string;
         format?: string;
         sessionId?: string;
+        text?: string;
       };
     } catch {
       return;
@@ -283,6 +289,103 @@ export class VoiceGateway implements OnGatewayConnection {
       this.cancelTurn(st, true);
       this.send(client, { type: "cancelled" });
       this.send(client, { type: "status", value: "ready" });
+      return;
+    }
+
+    if (msg.type === "turn.text") {
+      const finalText = (msg.text || "").trim();
+      if (!finalText) {
+        this.send(client, { type: "error", message: "Empty message" });
+        return;
+      }
+      if (st.busy) return;
+      // Interrupt voice capture / in-flight work.
+      if (st.listening || st.speaking || st.turnAbort) {
+        this.cancelTurn(st, true);
+      }
+      st.listening = false;
+      this.stopLiveSttTimer(st);
+      this.abortPartialStt(st);
+      st.chunks = [];
+      st.busy = true;
+      const turnAbort = new AbortController();
+      st.turnAbort = turnAbort;
+      const signal = turnAbort.signal;
+      try {
+        this.send(client, {
+          type: "transcript",
+          text: finalText,
+          partial: false,
+        });
+        this.send(client, { type: "status", value: "thinking" });
+        const wasInterrupted = !!st.lastInterrupted;
+        st.lastInterrupted = false;
+
+        const result = await this.harness.runTurn(
+          finalText,
+          st.sessionId,
+          wasInterrupted,
+          (statusText) => {
+            if (!signal.aborted) {
+              this.send(client, { type: "agent.status", text: statusText });
+            }
+          },
+          signal,
+          (token) => {
+            if (!signal.aborted) {
+              this.send(client, { type: "agent.delta", text: token });
+            }
+          },
+          () => {
+            if (!signal.aborted) {
+              this.send(client, { type: "agent.delta_clear" });
+            }
+          },
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          st.userId,
+          false, // speak=false — text chat, no TTS
+        );
+        if (signal.aborted) throw new TurnCancelledError();
+
+        st.sessionId = result.sessionId || st.sessionId;
+        if (st.userId && st.sessionId) {
+          void this.userSessions.ensureOwned(st.userId, st.sessionId).catch(
+            (e) =>
+              this.log.warn(
+                `session map failed: ${e instanceof Error ? e.message : e}`,
+              ),
+          );
+        }
+        this.send(client, {
+          type: "session",
+          sessionId: st.sessionId,
+        });
+        this.send(client, { type: "agent.reply", text: result.reply });
+        // No Nest TTS fallback for text turns.
+        st.speaking = false;
+        this.send(client, { type: "status", value: "ready" });
+      } catch (e) {
+        if (e instanceof TurnCancelledError || signal.aborted) {
+          this.log.log("Text turn cancelled by client");
+          st.speaking = false;
+          this.send(client, { type: "cancelled" });
+          this.send(client, { type: "status", value: "ready" });
+        } else {
+          const message = e instanceof Error ? e.message : "Turn failed";
+          this.log.error(message);
+          this.send(client, { type: "error", message });
+          st.speaking = false;
+          this.send(client, { type: "status", value: "error" });
+        }
+      } finally {
+        if (st.turnAbort === turnAbort) {
+          st.turnAbort = undefined;
+        }
+        st.busy = false;
+      }
       return;
     }
 
@@ -415,6 +518,7 @@ export class VoiceGateway implements OnGatewayConnection {
             st.speaking = false;
           },
           st.userId,
+          true, // speak — voice turns keep TTS
         );
         if (signal.aborted) throw new TurnCancelledError();
 

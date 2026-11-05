@@ -1,0 +1,3 @@
+# Dependencies moved to pyproject.toml
+#   pip install -e .
+#   pip install -e ".[dev]"   # includes mypy

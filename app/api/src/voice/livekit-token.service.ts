@@ -21,8 +21,23 @@ export class LiveKitTokenService {
 
   constructor(private readonly config: ConfigService) {}
 
-  private url(): string {
+  /** Browser / client WebSocket URL returned in the token payload. */
+  private clientUrl(): string {
     return (this.config.get<string>("LIVEKIT_URL") || "ws://127.0.0.1:7880").trim();
+  }
+
+  /**
+   * Nest → LiveKit RoomService / AgentDispatch base URL.
+   * In compose this is usually http://livekit:7880 while LIVEKIT_URL stays
+   * browser-reachable (ws://host:7880).
+   */
+  private apiUrl(): string {
+    const explicit = (this.config.get<string>("LIVEKIT_API_URL") || "").trim();
+    if (explicit) return explicit.replace(/\/$/, "");
+    const u = this.clientUrl();
+    if (u.startsWith("wss://")) return "https://" + u.slice(6);
+    if (u.startsWith("ws://")) return "http://" + u.slice(5);
+    return u;
   }
 
   private apiKey(): string {
@@ -35,14 +50,6 @@ export class LiveKitTokenService {
 
   private agentName(): string {
     return (this.config.get<string>("LIVEKIT_AGENT_NAME") || "supersupport").trim();
-  }
-
-  private httpHost(): string {
-    // RoomService / AgentDispatch need http(s), not ws
-    const u = this.url();
-    if (u.startsWith("wss://")) return "https://" + u.slice(6);
-    if (u.startsWith("ws://")) return "http://" + u.slice(5);
-    return u;
   }
 
   async createRoomToken(opts: {
@@ -61,7 +68,7 @@ export class LiveKitTokenService {
     const agentName = this.agentName();
     const meta = JSON.stringify({ session_id: sessionId, user_id: userId });
 
-    const host = this.httpHost();
+    const host = this.apiUrl();
     try {
       const rooms = new RoomServiceClient(host, apiKey, apiSecret);
       await rooms.createRoom({
@@ -70,7 +77,6 @@ export class LiveKitTokenService {
         metadata: meta,
       });
     } catch (err) {
-      // Room may already exist
       this.log.debug(
         `createRoom ${roomName}: ${err instanceof Error ? err.message : err}`,
       );
@@ -104,7 +110,6 @@ export class LiveKitTokenService {
       canSubscribe: true,
       canPublishData: true,
     });
-    // Also embed agent dispatch on the join token (Cloud / newer servers)
     at.roomConfig = new RoomConfiguration({
       agents: [
         new RoomAgentDispatch({
@@ -119,7 +124,7 @@ export class LiveKitTokenService {
       `issued livekit token room=${roomName} user=${userId} agent=${agentName}`,
     );
     return {
-      url: this.url(),
+      url: this.clientUrl(),
       token,
       roomName,
       agentName,

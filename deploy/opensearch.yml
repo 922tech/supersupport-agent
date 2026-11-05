@@ -1,0 +1,3 @@
+# Appended / mounted for SuperSupport OpenSearch (snapshot backups).
+# Core node settings also come from docker-compose environment.
+path.repo: ["/usr/share/opensearch/backup"]
