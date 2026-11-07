@@ -339,6 +339,9 @@ class TurnResumeRequest(BaseModel):
 
 @app.on_event("startup")
 def on_startup() -> None:
+    from harness.config import warn_if_nonstandard_llm_provider
+
+    warn_if_nonstandard_llm_provider()
     get_turn_service().ensure_ready()
 
 

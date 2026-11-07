@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+from urllib.parse import urlparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +34,8 @@ class Settings:
     opensearch_mem0_index: str
     opensearch_kb_index: str
     opensearch_checkpoint_index: str
+    opensearch_memory_index: str
+    opensearch_session_index: str
     session_data_dir: Path
     # context budgets (approx tokens ~ chars/4)
     budget_system: int = 800
@@ -117,6 +121,12 @@ class Settings:
             opensearch_checkpoint_index=os.getenv(
                 "OPENSEARCH_CHECKPOINT_INDEX", "supersupport_checkpoints"
             ),
+            opensearch_memory_index=os.getenv(
+                "OPENSEARCH_MEMORY_INDEX", "supersupport_session_memory"
+            ),
+            opensearch_session_index=os.getenv(
+                "OPENSEARCH_SESSION_INDEX", "supersupport_sessions"
+            ),
             session_data_dir=Path(
                 os.getenv("SESSION_DATA_DIR", str(default_sessions))
             ),
@@ -150,6 +160,36 @@ class Settings:
 
 
 _settings: Settings | None = None
+
+
+
+_log = logging.getLogger(__name__)
+
+
+def classify_llm_provider(base_url: str) -> str:
+    """Return ``openrouter``, ``openai``, or ``other`` from chat completions base URL."""
+    host = (urlparse((base_url or "").strip()).hostname or "").lower()
+    if host in {"openrouter.ai", "www.openrouter.ai"} or host.endswith(".openrouter.ai"):
+        return "openrouter"
+    if host in {"api.openai.com", "openai.com"} or host.endswith(".openai.com"):
+        return "openai"
+    return "other"
+
+
+def warn_if_nonstandard_llm_provider(settings: "Settings | None" = None) -> None:
+    """Warn once: we do not parse ``<think>`` tags; only OpenRouter/OpenAI are assumed."""
+    s = settings or get_settings()
+    kind = classify_llm_provider(s.openrouter_base_url)
+    if kind in {"openrouter", "openai"}:
+        return
+    _log.warning(
+        "LLM base URL %r is not OpenRouter or OpenAI (classified=%s). "
+        "This stack does not parse <think> tags in model text — use OpenRouter or "
+        "OpenAI (native reasoning parts) for thinking UX; other providers may embed "
+        "think markup in the answer stream.",
+        s.openrouter_base_url,
+        kind,
+    )
 
 
 def get_settings() -> Settings:

@@ -17,21 +17,21 @@ function sanitizeJwt(raw: string): string {
 }
 
 export function getAuthToken(): string {
+  if (typeof localStorage !== "undefined") {
+    for (const key of STORAGE_KEYS) {
+      const raw = localStorage.getItem(key)
+      if (!raw) continue
+      const v = sanitizeJwt(raw)
+      if (v) return v
+    }
+  }
+
+  // Fallback for first visit / no paste — vite env or nothing
   const fromEnv =
     (import.meta.env.VITE_JWT as string | undefined) ||
     (import.meta.env.VITE_ACCESS_TOKEN as string | undefined) ||
     ""
-  const envTok = sanitizeJwt(fromEnv)
-  if (envTok) return envTok
-
-  if (typeof localStorage === "undefined") return ""
-  for (const key of STORAGE_KEYS) {
-    const raw = localStorage.getItem(key)
-    if (!raw) continue
-    const v = sanitizeJwt(raw)
-    if (v) return v
-  }
-  return ""
+  return sanitizeJwt(fromEnv)
 }
 
 export function authHeaders(
@@ -66,6 +66,32 @@ export function setAuthToken(token: string): void {
   localStorage.setItem("access_token", v)
 }
 
+/** Drop every known storage key so the next connect prompts again. */
+export function clearAuthToken(): void {
+  if (typeof localStorage === "undefined") return
+  for (const key of STORAGE_KEYS) {
+    localStorage.removeItem(key)
+  }
+}
+
+/**
+ * Always prompt for a JWT (even if one is already stored) and save it.
+ * Returns the token (empty if cancelled).
+ */
+export function promptAuthToken(): string {
+  if (typeof window === "undefined") return ""
+  const entered = window.prompt(
+    "SuperSupport needs a JWT to talk to Nest.\n\nPaste your access token:",
+  )
+  const v = sanitizeJwt(entered || "")
+  if (!v) {
+    window.alert("No JWT set. Paste a token, then try Connect / Start live again.")
+    return ""
+  }
+  setAuthToken(v)
+  return v
+}
+
 /**
  * If no JWT is stored (and none from VITE_*), prompt the user and save it.
  * Returns the token (possibly empty if cancelled).
@@ -73,15 +99,5 @@ export function setAuthToken(token: string): void {
 export function ensureAuthToken(): string {
   const existing = getAuthToken()
   if (existing) return existing
-  if (typeof window === "undefined") return ""
-  const entered = window.prompt(
-    "SuperSupport needs a JWT to connect.\n\nPaste your access token:",
-  )
-  const v = sanitizeJwt(entered || "")
-  if (!v) {
-    window.alert("No JWT set. You can Connect again after pasting a token.")
-    return ""
-  }
-  setAuthToken(v)
-  return v
+  return promptAuthToken()
 }

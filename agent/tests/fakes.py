@@ -10,6 +10,11 @@ from harness.repos.checkpoint import CheckpointRepository
 from harness.repos.history import HistoryMessage, HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
+from harness.session import (
+    SessionConfig,
+    normalize_mcp_servers,
+    normalize_session_id,
+)
 
 
 class InMemoryHistoryRepository(HistoryRepository):
@@ -72,7 +77,7 @@ class InMemoryHistoryRepository(HistoryRepository):
             for m in self.list_session(session_id)
             if q and q in (m.content or "").lower()
         ]
-        return hits[: top_k]
+        return hits[:top_k]
 
 
 class InMemoryCheckpointRepository(CheckpointRepository):
@@ -126,3 +131,39 @@ class InMemorySessionMemory(SessionMemoryRepository):
     ) -> None:
         key = ((session_id or "").strip(), target, (user_id or "").strip())
         self._store[key] = content or ""
+
+
+class InMemorySessionConfigRepository:
+    """Test double for SessionConfigRepository."""
+
+    def __init__(self) -> None:
+        self._latest: dict[str, dict[str, Any]] = {}
+
+    def ensure_ready(self) -> None:
+        return
+
+    def get(self, session_id: str) -> SessionConfig | None:
+        sid = normalize_session_id(session_id)
+        raw = self._latest.get(sid)
+        return SessionConfig.from_dict(raw) if raw else None
+
+    def create(
+        self,
+        *,
+        session_id: str,
+        system_prompt: str,
+        mcp_servers: dict[str, str] | None = None,
+        overwrite: bool = False,
+    ) -> SessionConfig:
+        sid = normalize_session_id(session_id)
+        if sid in self._latest and not overwrite:
+            raise FileExistsError(f"session already exists: {sid}")
+        cfg = SessionConfig(
+            session_id=sid,
+            system_prompt=(system_prompt or "").strip(),
+            mcp_servers=normalize_mcp_servers(mcp_servers),
+        )
+        if not cfg.system_prompt:
+            raise ValueError("system_prompt is required")
+        self._latest[sid] = cfg.to_dict()
+        return cfg

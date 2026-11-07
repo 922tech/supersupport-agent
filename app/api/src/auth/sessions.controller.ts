@@ -7,8 +7,10 @@ import {
   Post,
   Put,
   Req,
+  Res,
   UseGuards,
 } from "@nestjs/common";
+import type { Response } from "express";
 import { randomUUID } from "crypto";
 import { HarnessClient } from "../voice/harness.client";
 import { JwtAuthGuard, type AuthedRequest } from "./auth.guard";
@@ -98,5 +100,107 @@ export class SessionsController {
       sessionId: result.sessionId,
       messages: result.messages,
     };
+  }
+
+  /**
+   * Text chat turn — proxies harness /v1/turn/stream (speak=false) as NDJSON.
+   * Events: status, token, token_clear, final, error. Independent of LiveKit.
+   */
+  @Post(":sessionId/turn")
+  async turn(
+    @Req() req: AuthedRequest,
+    @Res() res: Response,
+    @Param("sessionId") sessionId: string,
+    @Body() body: { text?: string },
+  ) {
+    const text = (body?.text || "").trim();
+    if (!text) {
+      res.status(400).json({ ok: false, error: "text required" });
+      return;
+    }
+    const sid = sessionId.trim();
+    await this.sessions.ensureOwned(req.user!.userId, sid);
+
+    let upstream: globalThis.Response;
+    try {
+      upstream = await this.harness.openTurnStream({
+        text,
+        sessionId: sid,
+        userId: req.user!.userId,
+        speak: false,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(502).json({ ok: false, error: msg });
+      return;
+    }
+
+    if (!upstream.ok || !upstream.body) {
+      const detail = await upstream.text().catch(() => "");
+      res.status(upstream.status || 502).json({
+        ok: false,
+        error: detail || `Harness stream failed (${upstream.status})`,
+      });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("X-Accel-Buffering", "no");
+    if (typeof (res as { flushHeaders?: () => void }).flushHeaders === "function") {
+      (res as { flushHeaders: () => void }).flushHeaders();
+    }
+
+    const reader = upstream.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let finalSid = sid;
+    let sawFinal = false;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+        buffer += chunk;
+        res.write(chunk);
+
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const msg = JSON.parse(trimmed) as {
+              type?: string;
+              session_id?: string;
+            };
+            if (msg.type === "final") {
+              sawFinal = true;
+              if (msg.session_id) finalSid = msg.session_id;
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!res.writableEnded) {
+        res.write(JSON.stringify({ type: "error", message: msg }) + "\n");
+      }
+    } finally {
+      if (!res.writableEnded) res.end();
+    }
+
+    if (sawFinal) {
+      const short = text.length > 40 ? text.slice(0, 40) + "…" : text;
+      try {
+        await this.sessions.ensureOwned(req.user!.userId, finalSid, short);
+      } catch {
+        /* title update best-effort */
+      }
+    }
   }
 }

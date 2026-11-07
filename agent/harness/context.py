@@ -309,10 +309,51 @@ class ContextManager:
     def _groups_to_messages(
         self, groups: list[list[HistoryMessage]], *, stub_tools: bool
     ) -> list[BaseMessage]:
+        """Convert history groups → LC messages; drop/repair orphan tool rows.
+
+        A ``ToolMessage`` is only emitted when an open assistant ``tool_calls``
+        id matches. Orphans (e.g. old Live trail writes) become a short system
+        note so providers never see illegal tool-role messages.
+        """
         out: list[BaseMessage] = []
+        pending_ids: set[str] = set()
         for group in groups or []:
             for m in group:
-                out.append(self._history_to_message(m, stub_tools=stub_tools))
+                msg = self._history_to_message(m, stub_tools=stub_tools)
+                if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
+                    out.append(msg)
+                    pending_ids = set()
+                    for tc in msg.tool_calls or []:
+                        if isinstance(tc, dict):
+                            tid = str(tc.get("id") or "").strip()
+                        else:
+                            tid = str(getattr(tc, "id", "") or "").strip()
+                        if tid:
+                            pending_ids.add(tid)
+                    continue
+                if isinstance(msg, ToolMessage):
+                    tid = str(getattr(msg, "tool_call_id", "") or "").strip()
+                    if tid and tid in pending_ids:
+                        out.append(msg)
+                        pending_ids.discard(tid)
+                        continue
+                    # Orphan tool result — keep signal as text, not ToolMessage.
+                    name = getattr(msg, "name", None) or (m.tool_name or "tool")
+                    body = msg.content if isinstance(msg.content, str) else str(msg.content)
+                    out.append(
+                        SystemMessage(
+                            content=(
+                                f"[Prior tool result name={name} "
+                                f"call_id={tid or m.turn_id or '?'}]\n{body}"
+                            )
+                        )
+                    )
+                    continue
+                # Plain user / assistant / system — clear open tool_calls so a
+                # later orphan cannot attach to a stale id set.
+                if isinstance(msg, (HumanMessage, AIMessage)):
+                    pending_ids.clear()
+                out.append(msg)
         return out
 
     @staticmethod

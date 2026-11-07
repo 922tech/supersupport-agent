@@ -181,7 +181,74 @@ export class HarnessClient {
     return { reply, sessionId: sid, audioStreamed };
   }
 
-  async getHistory(sessionId: string): Promise<HarnessHistoryResult> {
+  /**
+   * Open harness /v1/turn/stream (raw Response). Caller pipes NDJSON to the client.
+   */
+  async openTurnStream(opts: {
+    text: string;
+    sessionId?: string;
+    userId?: string;
+    interrupted?: boolean;
+    speak?: boolean;
+    signal?: AbortSignal;
+  }): Promise<globalThis.Response> {
+    return fetch(`${this.baseUrl()}/v1/turn/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: opts.text,
+        session_id: opts.sessionId || undefined,
+        user_id: opts.userId || undefined,
+        interrupted: !!opts.interrupted,
+        speak: opts.speak ?? false,
+      }),
+      signal: opts.signal,
+    });
+  }
+
+    /** Non-stream text turn (speak=false). For the web composer — not LiveKit. */
+  async turn(opts: {
+    text: string;
+    sessionId?: string;
+    userId?: string;
+    interrupted?: boolean;
+    signal?: AbortSignal;
+  }): Promise<HarnessTurnResult> {
+    const res = await fetch(`${this.baseUrl()}/v1/turn`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: opts.text,
+        session_id: opts.sessionId || undefined,
+        user_id: opts.userId || undefined,
+        interrupted: !!opts.interrupted,
+        speak: false,
+      }),
+      signal: opts.signal,
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      reply?: string;
+      session_id?: string;
+      detail?: string;
+    };
+    if (!res.ok) {
+      this.log.error(`Harness turn ${res.status}: ${JSON.stringify(body)}`);
+      throw new Error(
+        typeof body.detail === "string"
+          ? body.detail
+          : body.detail
+            ? JSON.stringify(body.detail)
+            : "Harness turn failed",
+      );
+    }
+    return {
+      reply: body.reply ?? "",
+      sessionId: body.session_id ?? opts.sessionId ?? "",
+      audioStreamed: false,
+    };
+  }
+
+    async getHistory(sessionId: string): Promise<HarnessHistoryResult> {
     const sid = (sessionId || "").trim();
     if (!sid) {
       return { sessionId: "", messages: [] };

@@ -3,7 +3,7 @@ import { Loader2, Mic, Plus, Radio, Square, Trash2 } from "lucide-react"
 import { Button } from "./components/ui/button"
 import { usePushToTalk, type VoiceStatus } from "./voice/usePushToTalk"
 import { useLiveRealtime, type LiveStatus } from "./voice/useLiveRealtime"
-import { ensureAuthToken } from "./voice/authToken"
+import { ensureAuthToken, getAuthToken, promptAuthToken } from "./voice/authToken"
 import { IntroCallsPanel } from "./components/IntroCallsPanel"
 
 type ChatMode = "ptt" | "live"
@@ -62,13 +62,19 @@ export default function App() {
   const historyLoading = isLive ? live.historyLoading : ptt.historyLoading
   const sessionId = isLive ? live.sessionId : ptt.sessionId
   const sessions = isLive ? live.sessions : ptt.sessions
-  const connected = isLive ? live.connected : ptt.connected
+  const voiceConnected = isLive ? live.connected : ptt.connected
   const connect = isLive ? live.connect : ptt.connect
   const disconnect = isLive ? live.disconnect : ptt.disconnect
   const selectSession = isLive ? live.selectSession : ptt.selectSession
   const newSession = isLive ? live.newSession : ptt.newSession
   const deleteSession = isLive ? live.deleteSession : ptt.deleteSession
   const sendText = isLive ? live.sendText : ptt.sendText
+
+  // Text chat uses Nest HTTP /sessions/:id/turn — no LiveKit / WS required.
+  const chatReady = isLive
+    ? !!getAuthToken() && !live.textBusy
+    : ptt.connected
+  const textWaiting = isLive ? live.textBusy : false
 
   useEffect(() => {
     const el = listRef.current
@@ -94,13 +100,18 @@ export default function App() {
   }
 
   const waiting = isLive
-    ? status === "connecting" || status === "tool" || status === "speaking"
+    ? status === "connecting" ||
+      status === "tool" ||
+      status === "speaking" ||
+      textWaiting
     : status === "connecting" ||
       status === "transcribing" ||
       status === "thinking" ||
       status === "speaking"
   const listening = !isLive && ptt.status === "listening"
   const speaking = isLive
+    ? live.status === "speaking"
+    : ptt.status === "speaking"
     ? live.status === "speaking"
     : ptt.status === "speaking"
 
@@ -178,11 +189,11 @@ export default function App() {
               ? "Live voice via LiveKit — agent tools + STT/LLM/TTS in the worker."
               : "Hold to talk, or type a message — text replies stay text-only."}
           </p>
-          <div className="mt-2 flex gap-1">
+          <div className="mt-2 flex flex-wrap items-center gap-1">
             <Button
               variant={isLive ? "default" : "ghost"}
               className="h-8 px-3 text-xs"
-              disabled={connected}
+              disabled={voiceConnected}
               onClick={() => switchMode("live")}
             >
               <Radio className="h-3.5 w-3.5" />
@@ -191,17 +202,30 @@ export default function App() {
             <Button
               variant={!isLive ? "default" : "ghost"}
               className="h-8 px-3 text-xs"
-              disabled={connected}
+              disabled={voiceConnected}
               onClick={() => switchMode("ptt")}
             >
               <Mic className="h-3.5 w-3.5" />
               Push-to-talk
             </Button>
+            <Button
+              variant="ghost"
+              className="h-8 px-3 text-xs"
+              disabled={voiceConnected}
+              title="Paste or replace the Nest JWT (localStorage)"
+              onClick={() => {
+                if (promptAuthToken()) {
+                  window.alert("JWT saved. Click Start live / Connect.")
+                }
+              }}
+            >
+              {getAuthToken() ? "JWT ✓" : "Set JWT"}
+            </Button>
           </div>
         </header>
 
         <section className="mb-3 flex shrink-0 flex-col items-center gap-2 border-b border-white/10 pb-3">
-          {!connected ? (
+          {!voiceConnected ? (
             <Button
               size="lg"
               onClick={() => void connect()}
@@ -336,7 +360,7 @@ export default function App() {
             {messages.length === 0 && !historyLoading ? (
               <p className="text-sm text-[var(--color-muted)]">
                 {isLive
-                  ? "No messages yet. Start live and speak, or type below."
+                  ? "No messages yet. Type below anytime — Start live for voice."
                   : "No messages yet. Hold the mic or type below."}
               </p>
             ) : (
@@ -375,10 +399,12 @@ export default function App() {
                 Transcribing…
               </p>
             ) : null}
-            {(isLive ? live.status === "tool" : ptt.status === "thinking") ? (
+            {(isLive
+              ? live.textBusy || live.status === "tool"
+              : ptt.status === "thinking") ? (
               <p className="inline-flex items-center gap-2 text-sm text-[var(--color-muted)]">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                {liveStatus || (isLive ? "Running tools…" : "Thinking…")}
+                {liveStatus || (isLive ? "Thinking…" : "Thinking…")}
               </p>
             ) : null}
             {speaking ? (
@@ -393,8 +419,8 @@ export default function App() {
             onSubmit={(e) => {
               e.preventDefault()
               const text = draft.trim()
-              if (!text || !connected || waiting) return
-              sendText(text)
+              if (!text || !chatReady || waiting) return
+              void sendText(text)
               setDraft("")
             }}
           >
@@ -402,21 +428,25 @@ export default function App() {
               type="text"
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              disabled={!connected || waiting}
+              disabled={!chatReady || waiting}
               placeholder={
-                connected
-                  ? waiting
+                isLive
+                  ? textWaiting
                     ? "Wait for the agent…"
-                    : "Type a message…"
-                  : isLive
-                    ? "Start live to chat…"
+                    : chatReady
+                      ? "Type a message…"
+                      : "Set JWT to chat…"
+                  : chatReady
+                    ? waiting
+                      ? "Wait for the agent…"
+                      : "Type a message…"
                     : "Connect to chat…"
               }
               className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/20 px-3 py-2 text-sm text-[var(--color-foreground)] outline-none placeholder:text-[var(--color-muted)] focus:border-sky-400/40 disabled:opacity-50"
             />
             <Button
               type="submit"
-              disabled={!connected || waiting || !draft.trim()}
+              disabled={!chatReady || waiting || !draft.trim()}
               className="shrink-0"
             >
               Send

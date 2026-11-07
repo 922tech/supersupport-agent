@@ -3,8 +3,6 @@ import { ConfigService } from "@nestjs/config";
 import {
   AccessToken,
   AgentDispatchClient,
-  RoomAgentDispatch,
-  RoomConfiguration,
   RoomServiceClient,
 } from "livekit-server-sdk";
 
@@ -73,6 +71,7 @@ export class LiveKitTokenService {
     });
 
     const host = this.apiUrl();
+    let apiReachable = false;
     try {
       const rooms = new RoomServiceClient(host, apiKey, apiSecret);
       await rooms.createRoom({
@@ -80,21 +79,58 @@ export class LiveKitTokenService {
         emptyTimeout: 60 * 10,
         metadata: meta,
       });
+      apiReachable = true;
     } catch (err) {
-      this.log.debug(
-        `createRoom ${roomName}: ${err instanceof Error ? err.message : err}`,
-      );
+      const msg = err instanceof Error ? err.message : String(err);
+      // Room may already exist — that still means LiveKit answered.
+      if (/already exists|conflict/i.test(msg)) {
+        apiReachable = true;
+      } else if (/fetch failed|ECONNREFUSED|ENOTFOUND|network/i.test(msg)) {
+        this.log.error(`LiveKit unreachable at ${host}: ${msg}`);
+        throw new ServiceUnavailableException(
+          `LiveKit unreachable at ${host} — is the server running?`,
+        );
+      } else {
+        this.log.debug(`createRoom ${roomName}: ${msg}`);
+      }
     }
 
     try {
       const dispatch = new AgentDispatchClient(host, apiKey, apiSecret);
-      await dispatch.createDispatch(roomName, agentName, { metadata: meta });
+      const roomSvc = new RoomServiceClient(host, apiKey, apiSecret);
+      // Second Start live must not stack another agent in the same room --
+      // two Realtime jobs on one mic produce silence after the first greeting.
+      let alreadyAgent = false;
+      try {
+        const parts = await roomSvc.listParticipants(roomName);
+        alreadyAgent = parts.some(
+          (p) =>
+            (p.identity || "").startsWith("agent-") ||
+            Number(p.kind) === 4,
+        );
+      } catch {
+        /* room empty/missing */
+      }
+      if (alreadyAgent) {
+        this.log.log(
+          `skip agent dispatch ${agentName}->${roomName}: agent already in room`,
+        );
+      } else {
+        await dispatch.createDispatch(roomName, agentName, { metadata: meta });
+      }
+      apiReachable = true;
     } catch (err) {
-      this.log.warn(
-        `agent dispatch ${agentName}→${roomName}: ${
-          err instanceof Error ? err.message : err
-        }`,
-      );
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/fetch failed|ECONNREFUSED|ENOTFOUND|network/i.test(msg)) {
+        this.log.error(`agent dispatch ${agentName}→${roomName}: ${msg}`);
+        if (!apiReachable) {
+          throw new ServiceUnavailableException(
+            `LiveKit unreachable at ${host} — agent dispatch failed`,
+          );
+        }
+      } else {
+        this.log.warn(`agent dispatch ${agentName}→${roomName}: ${msg}`);
+      }
     }
 
     const at = new AccessToken(apiKey, apiSecret, {
@@ -114,14 +150,9 @@ export class LiveKitTokenService {
       canSubscribe: true,
       canPublishData: true,
     });
-    at.roomConfig = new RoomConfiguration({
-      agents: [
-        new RoomAgentDispatch({
-          agentName,
-          metadata: meta,
-        }),
-      ],
-    });
+    // Do not embed roomConfig/agents in the JWT — LiveKit 1.8.x rejects
+    // newer SDK fields (e.g. restartPolicy) and the browser signal fails with
+    // "could not establish signal connection". AgentDispatchClient above is enough.
 
     const token = await at.toJwt();
     this.log.log(

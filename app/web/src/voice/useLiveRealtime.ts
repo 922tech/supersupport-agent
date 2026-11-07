@@ -5,7 +5,7 @@ import {
   Track,
   type TranscriptionSegment,
 } from "livekit-client"
-import { authHeaders, ensureAuthToken } from "./authToken"
+import { authHeaders, clearAuthToken, ensureAuthToken, promptAuthToken } from "./authToken"
 import {
   type ChatSession,
   createOrTouchSession,
@@ -15,6 +15,9 @@ import {
   loadActiveSessionId,
   setActiveSessionId,
 } from "./sessions"
+
+/** Survives React remount/HMR so connect()/cleanup can still disconnect. */
+let sharedLiveRoom: Room | null = null
 
 export type LiveStatus =
   | "idle"
@@ -53,6 +56,7 @@ export function useLiveRealtime() {
   const [sessionId, setSessionId] = useState(() => loadActiveSessionId())
   const [sessions, setSessions] = useState<ChatSession[]>([])
   const [historyLoading, setHistoryLoading] = useState(false)
+  const [textBusy, setTextBusy] = useState(false)
   const [liveStatus, setLiveStatus] = useState("")
 
   const roomRef = useRef<Room | null>(null)
@@ -119,8 +123,9 @@ export function useLiveRealtime() {
   )
 
   const cleanup = useCallback(() => {
-    const room = roomRef.current
+    const room = roomRef.current || sharedLiveRoom
     roomRef.current = null
+    sharedLiveRoom = null
     if (room) {
       try {
         room.disconnect()
@@ -174,6 +179,13 @@ export function useLiveRealtime() {
       })
       if (!res.ok) {
         const body = await res.text()
+        if (res.status === 401 || res.status === 403) {
+          clearAuthToken()
+          if (!promptAuthToken()) {
+            throw new Error("Missing JWT — paste a token when prompted")
+          }
+          throw new Error("JWT rejected by Nest — token cleared; click Start live again")
+        }
         throw new Error(body || `Room token failed (${res.status})`)
       }
       const creds = (await res.json()) as RoomTokenResponse
@@ -186,6 +198,7 @@ export function useLiveRealtime() {
         dynacast: true,
       })
       roomRef.current = room
+      sharedLiveRoom = room
 
       const audio = document.createElement("audio")
       audio.autoplay = true
@@ -249,7 +262,11 @@ export function useLiveRealtime() {
       setLiveStatus("Live — speak anytime")
     } catch (err) {
       cleanup()
-      const msg = err instanceof Error ? err.message : String(err)
+      let msg = err instanceof Error ? err.message : String(err)
+      if (/signal connection|websocket|Failed to fetch|NetworkError/i.test(msg)) {
+        msg =
+          "Could not reach LiveKit (signal). Is livekit up on :7880 and LIVEKIT_URL reachable from the browser?"
+      }
       setError(msg)
       setStatus("error")
       setLiveStatus("")
@@ -258,7 +275,7 @@ export function useLiveRealtime() {
 
   const selectSession = useCallback(
     async (id: string) => {
-      disconnect()
+      if (roomRef.current) disconnect()
       setSessionId(id)
       setActiveSessionId(id)
       sessionIdRef.current = id
@@ -294,31 +311,166 @@ export function useLiveRealtime() {
   )
 
   const sendText = useCallback(
-    (text: string) => {
-      const room = roomRef.current
+    async (text: string) => {
       const t = text.trim()
-      if (!room || !t) return
-      appendMsg({ id: newId(), role: "user", content: t })
-      // Text via data channel for agent — best-effort; mic is primary for live
-      const encoder = new TextEncoder()
-      void room.localParticipant.publishData(encoder.encode(t), {
-        reliable: true,
-        topic: "lk.chat",
-      })
+      if (!t || textBusy) return
+      if (!ensureAuthToken()) {
+        setError("Missing JWT — paste a token when prompted")
+        return
+      }
+
+      let sid = sessionIdRef.current
+      if (!sid) {
+        sid = createSessionId()
+        await createOrTouchSession(sid, "New chat")
+        setSessionId(sid)
+        setActiveSessionId(sid)
+        sessionIdRef.current = sid
+        await refreshSessions()
+      }
+
+      const userMsgId = newId()
+      const asstId = newId()
+      appendMsg({ id: userMsgId, role: "user", content: t })
+      appendMsg({ id: asstId, role: "assistant", content: "", pending: true })
+      setTextBusy(true)
+      setError(null)
+      setLiveStatus("Thinking…")
+
+      const patchAssistant = (content: string, pending = true) => {
+        setMessages((prev) => {
+          const idx = prev.findIndex((m) => m.id === asstId)
+          if (idx < 0) {
+            return [
+              ...prev,
+              { id: asstId, role: "assistant" as const, content, pending },
+            ]
+          }
+          const copy = prev.slice()
+          copy[idx] = { ...copy[idx], content, pending }
+          return copy
+        })
+      }
+
+      try {
+        const res = await fetch(
+          `${API_BASE}/sessions/${encodeURIComponent(sid)}/turn`,
+          {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ text: t }),
+          },
+        )
+
+        const ctype = (res.headers.get("content-type") || "").toLowerCase()
+        if (!res.ok) {
+          const body = (await res.json().catch(() => ({}))) as {
+            error?: string
+            message?: string
+          }
+          throw new Error(
+            body.error || body.message || `Turn failed (${res.status})`,
+          )
+        }
+
+        // Non-stream fallback (old Nest) — single JSON body.
+        if (!ctype.includes("ndjson") || !res.body) {
+          const body = (await res.json().catch(() => ({}))) as {
+            reply?: string
+            sessionId?: string
+          }
+          if (body.sessionId && body.sessionId !== sid) {
+            sid = body.sessionId
+            setSessionId(sid)
+            setActiveSessionId(sid)
+            sessionIdRef.current = sid
+          }
+          patchAssistant(body.reply || "", false)
+          await refreshSessions()
+          return
+        }
+
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ""
+        let draft = ""
+        let finalReply: string | null = null
+
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const lines = buffer.split("\n")
+          buffer = lines.pop() ?? ""
+          for (const line of lines) {
+            const trimmed = line.trim()
+            if (!trimmed) continue
+            let msg: {
+              type?: string
+              text?: string
+              reply?: string
+              session_id?: string
+              message?: string
+            }
+            try {
+              msg = JSON.parse(trimmed) as typeof msg
+            } catch {
+              continue
+            }
+            if (msg.type === "status" && msg.text) {
+              setLiveStatus(msg.text)
+            } else if (msg.type === "token" && msg.text != null) {
+              draft += msg.text
+              patchAssistant(draft, true)
+            } else if (msg.type === "token_clear") {
+              draft = ""
+              patchAssistant("", true)
+            } else if (msg.type === "final") {
+              finalReply = msg.reply ?? draft
+              if (msg.session_id && msg.session_id !== sid) {
+                sid = msg.session_id
+                setSessionId(sid)
+                setActiveSessionId(sid)
+                sessionIdRef.current = sid
+              }
+            } else if (msg.type === "error") {
+              throw new Error(msg.message || "Turn stream error")
+            }
+          }
+        }
+
+        patchAssistant(finalReply ?? draft, false)
+        await refreshSessions()
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        setError(msg)
+        patchAssistant(`(error: ${msg})`, false)
+      } finally {
+        setTextBusy(false)
+        setLiveStatus(
+          status === "live" || status === "tool" || status === "speaking"
+            ? "Live — speak anytime"
+            : "",
+        )
+      }
     },
-    [appendMsg],
+    [appendMsg, refreshSessions, textBusy, status],
   )
 
   useEffect(() => {
     void refreshSessions()
-    return () => cleanup()
-  }, [cleanup, refreshSessions])
+  }, [refreshSessions])
+
+  // Do NOT room.disconnect() on effect teardown — React StrictMode / Vite HMR
+  // remounts this hook and was killing Live mid-call (CLIENT_REQUEST_LEAVE).
+  // Explicit disconnect()/connect() still clean up; tab close drops WebRTC.
 
   return {
     status,
     error,
     messages,
     liveStatus,
+    textBusy,
     sessionId: sessionId || null,
     sessions,
     historyLoading,

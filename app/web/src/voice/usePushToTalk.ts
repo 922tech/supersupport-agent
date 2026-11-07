@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { AudioCapture } from "./audioCapture"
 import { AudioPlayback } from "./audioPlayback"
-import { authHeaders, ensureAuthToken, getAuthToken, voiceWsUrl } from "./authToken"
+import { authHeaders, clearAuthToken, ensureAuthToken, getAuthToken, promptAuthToken, voiceWsUrl } from "./authToken"
 import {
   type ChatSession,
   createOrTouchSession,
@@ -482,6 +482,10 @@ export function usePushToTalk() {
       if (msg.type === "error") {
         void playbackRef.current.stop()
         setError(msg.message ?? "Unknown error")
+        if (/Unauthorized|JWT/i.test(msg.message ?? "")) {
+          clearAuthToken()
+          promptAuthToken()
+        }
         setStatus("error")
       }
     }

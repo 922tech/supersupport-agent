@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
+import uuid
 import logging
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
@@ -18,6 +18,7 @@ from harness.clients import (
     get_history_repo,
     get_ltm_repo,
     get_memory_repo,
+    get_session_config_repo,
 )
 from harness.config import get_settings
 from harness.enums import MCP_TOOLS_ALL, ApprovalMode, CheckpointStatus
@@ -106,12 +107,14 @@ class HarnessSession:
         history_worker: HistoryPersistWorker | None = None,
         ltm_worker: LtmUpdateWorker | None = None,
         checkpoint_worker: CheckpointPersistWorker | None = None,
+        session_configs: Any | None = None,
         system_prompt: str | None = None,
     ) -> None:
         self.history = history or get_history_repo()
         self.memory = memory or get_memory_repo()
         self.ltm = ltm if ltm is not None else get_ltm_repo()
         self.checkpoint = checkpoint or get_checkpoint_repo()
+        self.session_configs = session_configs or get_session_config_repo()
         self.history_worker = history_worker or HistoryPersistWorker(self.history)
         self.ltm_worker = ltm_worker or LtmUpdateWorker(self.ltm)
         self.checkpoint_worker = checkpoint_worker or CheckpointPersistWorker(
@@ -131,6 +134,8 @@ class HarnessSession:
         """Indexes + outbox workers (no graph / mem0 heavy init)."""
         self.history.ensure_ready()
         self.checkpoint.ensure_ready()
+        self.memory.ensure_ready()
+        self.session_configs.ensure_ready()
         self.history_worker.start()
         self.ltm_worker.start()
         self.checkpoint_worker.start()
@@ -355,21 +360,64 @@ class HarnessSession:
         *,
         interrupted: bool,
     ) -> list[HistoryRow]:
-        """Live / Realtime path: user + optional tool trail + assistant."""
+        """Live / Realtime path: user + tool_calls + tool results + assistant.
+
+        Emits the same pairing shape as ``rows_from_turn`` so ContextBuilder can
+        rebuild a provider-legal transcript (assistant tool_calls → tool rows).
+        """
         rows: list[HistoryRow] = []
         if user_text:
             rows.append(HistoryRow(role="user", content=user_text))
         if interrupted:
             return rows
-        for tr in tool_rows or []:
+
+        trail = list(tool_rows or [])
+        if trail:
+            serializable: list[dict[str, Any]] = []
+            normalized: list[dict[str, Any]] = []
+            for tr in trail:
+                name = str(tr.get("name") or "")
+                call_id = str(tr.get("call_id") or "").strip() or str(uuid.uuid4())
+                args = tr.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args) if args.strip() else {}
+                    except Exception:  # noqa: BLE001
+                        args = {"_raw": args}
+                if not isinstance(args, dict):
+                    args = {}
+                serializable.append(
+                    {
+                        "id": call_id,
+                        "name": name,
+                        "args": args,
+                        "type": "tool_call",
+                    }
+                )
+                normalized.append(
+                    {
+                        "name": name,
+                        "call_id": call_id,
+                        "content": str(tr.get("content") or tr.get("output") or ""),
+                    }
+                )
             rows.append(
                 HistoryRow(
-                    role="tool",
-                    content=str(tr.get("content") or tr.get("output") or ""),
-                    tool_name=str(tr.get("name") or ""),
-                    tool_call_id=str(tr.get("call_id") or ""),
+                    role="assistant",
+                    content="",
+                    tool_calls_json=json.dumps(serializable, ensure_ascii=False),
                 )
             )
+            for tr in normalized:
+                rows.append(
+                    HistoryRow(
+                        role="tool",
+                        content=tr["content"],
+                        tool_name=tr["name"],
+                        tool_call_id=tr["call_id"],
+                    )
+                )
+
         at = (assistant_text or "").strip()
         if at:
             rows.append(HistoryRow(role="assistant", content=at))
@@ -492,24 +540,8 @@ class HarnessSession:
             CheckpointJob(session_id=session_id, snapshot=snap)
         )
 
-    def _session_config_path(self, session_id: str) -> Path:
-        sid = normalize_session_id(session_id)
-        d = self._settings.session_data_dir / "sessions" / sid
-        d.mkdir(parents=True, exist_ok=True)
-        return d / "config.json"
-
     def get_session_config(self, session_id: str) -> SessionConfig | None:
-        path = self._session_config_path(session_id)
-        if not path.exists():
-            return None
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("session config read failed %s: %s", session_id, exc)
-            return None
-        if not isinstance(data, dict):
-            return None
-        return SessionConfig.from_dict({**data, "session_id": session_id})
+        return self.session_configs.get(session_id)
 
     def create_session(
         self,
@@ -520,22 +552,12 @@ class HarnessSession:
         overwrite: bool = False,
     ) -> SessionConfig:
         """Bootstrap a session: F0 system_prompt + MCP server name→URL map."""
-        sid = normalize_session_id(session_id)
-        path = self._session_config_path(sid)
-        if path.exists() and not overwrite:
-            raise FileExistsError(f"session already exists: {sid}")
-        cfg = SessionConfig(
-            session_id=sid,
-            system_prompt=(system_prompt or "").strip(),
-            mcp_servers=normalize_mcp_servers(mcp_servers),
+        return self.session_configs.create(
+            session_id=session_id,
+            system_prompt=system_prompt,
+            mcp_servers=mcp_servers,
+            overwrite=overwrite,
         )
-        if not cfg.system_prompt:
-            raise ValueError("system_prompt is required")
-        path.write_text(
-            json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2) + chr(10),
-            encoding="utf-8",
-        )
-        return cfg
 
     def get_mcp_servers(self, session_id: str) -> dict[str, str]:
         cfg = self.get_session_config(session_id)

@@ -307,6 +307,7 @@ class SupportAgentGraph:
 
     @staticmethod
     def _message_text(msg: AIMessage | AIMessageChunk) -> str:
+        """Visible answer text only. Does not parse ``<think>`` tags (OpenRouter/OpenAI)."""
         content = getattr(msg, "content", None)
         if isinstance(content, str):
             return content

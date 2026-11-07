@@ -99,7 +99,29 @@ def _make_livekit_tools() -> list:
                 except Exception as exc:  # noqa: BLE001
                     out = json.dumps({"ok": False, "error": str(exc)})
                 text = out if isinstance(out, str) else json.dumps(out)
-                trail.append({"name": tool_name, "call_id": "", "content": text})
+                fc = getattr(context, "function_call", None)
+                call_id = str(getattr(fc, "call_id", "") or "").strip()
+                raw_args = getattr(fc, "arguments", None)
+                if raw_args is None:
+                    arguments: dict[str, object] = dict(args)
+                elif isinstance(raw_args, dict):
+                    arguments = dict(raw_args)
+                elif isinstance(raw_args, str):
+                    try:
+                        parsed = json.loads(raw_args) if raw_args.strip() else {}
+                        arguments = parsed if isinstance(parsed, dict) else {"_raw": raw_args}
+                    except Exception:  # noqa: BLE001
+                        arguments = {"_raw": raw_args}
+                else:
+                    arguments = dict(args)
+                trail.append(
+                    {
+                        "name": tool_name,
+                        "call_id": call_id,
+                        "arguments": arguments,
+                        "content": text,
+                    }
+                )
                 return text
 
             _impl.__name__ = tool_name
@@ -199,10 +221,11 @@ class SuperSupportAgent(Agent):
     def on_session_close(self) -> None:
         """Flush user-only history if the session ends mid-turn."""
         if self._turn_user and not self._committed_for_turn:
-            self._commit_history("", interrupted=True)
-        ud = _session_userdata(self.session)
-        ud["mcp_headers"] = {}
-        ud["mcp_auth"] = False
+            try:
+                self._commit_history("", interrupted=True)
+            except Exception:  # noqa: BLE001
+                logger.exception("commit on session close failed")
+        # Activity may already be torn down — never touch self.session here.
 
     def _commit_history(self, assistant_text: str, *, interrupted: bool) -> None:
         if self._committed_for_turn and not interrupted:
@@ -374,6 +397,9 @@ server = AgentServer()
 
 @server.rtc_session(agent_name=AGENT_NAME)
 async def entrypoint(ctx: JobContext) -> None:
+    from harness.config import warn_if_nonstandard_llm_provider
+
+    warn_if_nonstandard_llm_provider()
     await ctx.connect()
     userdata = _handshake_userdata(ctx)
     logger.info(
@@ -398,6 +424,17 @@ async def entrypoint(ctx: JobContext) -> None:
     )
 
     agent = SuperSupportAgent()
+
+    @session.on("user_input_transcribed")
+    def _on_user_transcript(ev) -> None:  # noqa: ANN001
+        # Realtime server-VAD never calls on_user_turn_completed; keep _turn_user in sync.
+        if not getattr(ev, "is_final", False):
+            return
+        text = str(getattr(ev, "transcript", None) or "").strip()
+        if text:
+            agent._turn_user = text
+            agent._interrupted = False
+            agent._committed_for_turn = False
 
     @session.on("conversation_item_added")
     def _on_item(ev) -> None:  # noqa: ANN001

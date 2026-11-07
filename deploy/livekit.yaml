@@ -13,8 +13,10 @@ rtc:
   # Single UDP port is friendlier for Docker port publishing than a wide range.
   udp_port: 7882
   # true: advertise public/external IP (typical VPS). For browser-on-same-host
-  # only, set false and optionally node_ip: 127.0.0.1
-  use_external_ip: true
+  # only, set false and set node_ip to a host-reachable address
+  use_external_ip: false
+  # Advertise loopback so browser WebRTC reaches host-mapped ports
+  node_ip: 127.0.0.1
 
 room:
   empty_timeout: 300

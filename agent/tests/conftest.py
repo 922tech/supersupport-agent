@@ -11,6 +11,7 @@ from harness.turn import TurnService
 from tests.fakes import (
     InMemoryCheckpointRepository,
     InMemoryHistoryRepository,
+    InMemorySessionConfigRepository,
     InMemorySessionMemory,
     NullLtmRepository,
 )
@@ -18,7 +19,7 @@ from tests.fakes import (
 
 @pytest.fixture
 def session_dir(tmp_path, monkeypatch: pytest.MonkeyPatch):
-    """Isolate SessionConfig files under a temp dir."""
+    """Isolate any leftover file paths under a temp dir."""
     root = tmp_path / "sessions_root"
     root.mkdir()
     monkeypatch.setenv("SESSION_DATA_DIR", str(root))
@@ -64,6 +65,7 @@ def harness_session(session_dir, mcp_keypair) -> HarnessSession:
         memory=memory,
         ltm=ltm,
         checkpoint=checkpoint,
+        session_configs=InMemorySessionConfigRepository(),
         history_worker=HistoryPersistWorker(history),
         ltm_worker=LtmUpdateWorker(ltm),
         checkpoint_worker=CheckpointPersistWorker(checkpoint),

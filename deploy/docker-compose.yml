@@ -139,7 +139,7 @@ services:
       - --config
       - /etc/livekit.yaml
       - --keys
-      - ${LIVEKIT_API_KEY:-devkey}:${LIVEKIT_API_SECRET:-secret}
+      - "${LIVEKIT_API_KEY:-devkey}: ${LIVEKIT_API_SECRET:-secret}"
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
     ports:

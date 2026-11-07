@@ -11,7 +11,14 @@ if TYPE_CHECKING:
     from harness.repos.checkpoint import OpenSearchCheckpointRepository
     from harness.repos.history import OpenSearchHistoryRepository
     from harness.repos.ltm import Mem0LongTermMemoryRepository
-    from harness.repos.memory import FileSessionMemoryRepository
+    from harness.repos.memory import (
+        OpenSearchSessionMemoryRepository,
+        SessionMemoryRepository,
+    )
+    from harness.repos.session_config import (
+        OpenSearchSessionConfigRepository,
+        SessionConfigRepository,
+    )
     from kb.embedding_client import OpenAIEmbeddingClient
     from kb.retriever import OpenSearchKbRetriever
 
@@ -20,13 +27,14 @@ _os_client: OpenSearch | None = None
 _embed_client: OpenAIEmbeddingClient | None = None
 _history_repo: OpenSearchHistoryRepository | None = None
 _checkpoint_repo: OpenSearchCheckpointRepository | None = None
-_memory_repo: FileSessionMemoryRepository | None = None
+_memory_repo: SessionMemoryRepository | None = None
+_session_config_repo: SessionConfigRepository | None = None
 _ltm_repo: Mem0LongTermMemoryRepository | None = None
 _kb_retriever: OpenSearchKbRetriever | None = None
 
 
 def get_opensearch_client() -> OpenSearch:
-    """One OpenSearch client for history + KB + checkpoints."""
+    """One OpenSearch client for history + KB + checkpoints + memory."""
     global _os_client
     if _os_client is not None:
         return _os_client
@@ -85,16 +93,30 @@ def get_checkpoint_repo() -> OpenSearchCheckpointRepository:
         return _checkpoint_repo
 
 
-def get_memory_repo() -> FileSessionMemoryRepository:
+def get_memory_repo() -> SessionMemoryRepository:
     global _memory_repo
     if _memory_repo is not None:
         return _memory_repo
+    client = get_opensearch_client()
     with _lock:
         if _memory_repo is None:
-            from harness.repos.memory import FileSessionMemoryRepository
+            from harness.repos.memory import OpenSearchSessionMemoryRepository
 
-            _memory_repo = FileSessionMemoryRepository()
+            _memory_repo = OpenSearchSessionMemoryRepository(client=client)
         return _memory_repo
+
+
+def get_session_config_repo() -> SessionConfigRepository:
+    global _session_config_repo
+    if _session_config_repo is not None:
+        return _session_config_repo
+    client = get_opensearch_client()
+    with _lock:
+        if _session_config_repo is None:
+            from harness.repos.session_config import OpenSearchSessionConfigRepository
+
+            _session_config_repo = OpenSearchSessionConfigRepository(client=client)
+        return _session_config_repo
 
 
 def get_ltm_repo() -> Mem0LongTermMemoryRepository:
