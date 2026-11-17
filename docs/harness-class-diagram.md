@@ -165,10 +165,10 @@ sequenceDiagram
 
 | Concern | Abstraction | Default | Backend |
 |---------|-------------|---------|---------|
-| Session bootstrap | `SessionConfig` | Files | `sessions/{id}/config.json` (prompt + MCP URLs) |
+| Session bootstrap | `SessionConfig` | OpenSearch append-only | `supersupport_sessions` (prompt + MCP name→URL; no secrets) |
 | Turn history | `HistoryRepository` | OpenSearch | `supersupport_history` |
 | Checkpoints | `CheckpointRepository` | OpenSearch | `supersupport_checkpoints` (append-only; **no MCP secrets**) |
-| Session notes | `SessionMemoryRepository` | Files | `USER.md` / `AGENT.md` |
+| Session notes | `SessionMemoryRepository` | OpenSearch append-only | `supersupport_session_memory` (USER by user_id, AGENT by session_id) |
 | Long-term memory | `LongTermMemoryRepository` | mem0 | OpenSearch vectors + SQLite history log |
 | MCP credentials | X25519 sealed box | Keyring PEM | `MCP_KEYS_DIR/{alias}.pem` — decrypt per HTTP turn; once into LiveKit userdata |
 | Intro calls | Nest Prisma | Postgres | via MCP Streamable HTTP |

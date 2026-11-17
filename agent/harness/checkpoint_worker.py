@@ -57,7 +57,7 @@ class CheckpointPersistWorker:
             try:
                 if job is None:
                     return
-                cid = self._checkpoint.append(job.session_id, job.snapshot)
+                cid = self._checkpoint.append(job.session_id, job.snapshot, refresh=True)
                 logger.info(
                     "Checkpoint job done session=%s id=%s",
                     job.session_id,

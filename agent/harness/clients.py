@@ -8,12 +8,19 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from opensearchpy import OpenSearch
 
-    from harness.repos.checkpoint import OpenSearchCheckpointRepository
+    from harness.repos.checkpoint import (
+        OpenSearchCheckpointRepository,
+        OpenSearchResumeClaimRepository,
+    )
     from harness.repos.history import OpenSearchHistoryRepository
     from harness.repos.ltm import Mem0LongTermMemoryRepository
     from harness.repos.memory import (
         OpenSearchSessionMemoryRepository,
         SessionMemoryRepository,
+    )
+    from harness.repos.ledger import (
+        OpenSearchSessionLedgerRepository,
+        SessionLedgerRepository,
     )
     from harness.repos.session_config import (
         OpenSearchSessionConfigRepository,
@@ -27,7 +34,9 @@ _os_client: OpenSearch | None = None
 _embed_client: OpenAIEmbeddingClient | None = None
 _history_repo: OpenSearchHistoryRepository | None = None
 _checkpoint_repo: OpenSearchCheckpointRepository | None = None
+_resume_claim_repo: OpenSearchResumeClaimRepository | None = None
 _memory_repo: SessionMemoryRepository | None = None
+_ledger_repo: SessionLedgerRepository | None = None
 _session_config_repo: SessionConfigRepository | None = None
 _ltm_repo: Mem0LongTermMemoryRepository | None = None
 _kb_retriever: OpenSearchKbRetriever | None = None
@@ -93,6 +102,19 @@ def get_checkpoint_repo() -> OpenSearchCheckpointRepository:
         return _checkpoint_repo
 
 
+def get_resume_claim_repo() -> OpenSearchResumeClaimRepository:
+    global _resume_claim_repo
+    if _resume_claim_repo is not None:
+        return _resume_claim_repo
+    client = get_opensearch_client()
+    with _lock:
+        if _resume_claim_repo is None:
+            from harness.repos.checkpoint import OpenSearchResumeClaimRepository
+
+            _resume_claim_repo = OpenSearchResumeClaimRepository(client=client)
+        return _resume_claim_repo
+
+
 def get_memory_repo() -> SessionMemoryRepository:
     global _memory_repo
     if _memory_repo is not None:
@@ -104,6 +126,19 @@ def get_memory_repo() -> SessionMemoryRepository:
 
             _memory_repo = OpenSearchSessionMemoryRepository(client=client)
         return _memory_repo
+
+
+def get_ledger_repo() -> SessionLedgerRepository:
+    global _ledger_repo
+    if _ledger_repo is not None:
+        return _ledger_repo
+    client = get_opensearch_client()
+    with _lock:
+        if _ledger_repo is None:
+            from harness.repos.ledger import OpenSearchSessionLedgerRepository
+
+            _ledger_repo = OpenSearchSessionLedgerRepository(client=client)
+        return _ledger_repo
 
 
 def get_session_config_repo() -> SessionConfigRepository:

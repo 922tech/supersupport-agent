@@ -8,7 +8,7 @@ import pytest
 
 from harness.config import reset_settings
 from harness.repos.session_config import OpenSearchSessionConfigRepository
-
+from harness.session import SessionExistsError
 
 class _FakeIndices:
     def exists(self, index: str) -> bool:
@@ -29,9 +29,18 @@ class _FakeOS:
         index: str,
         id: str,
         body: dict[str, Any],
-        refresh: bool | str = False,
+        params: dict[str, Any] | None = None,
+        headers: Any = None,
     ) -> None:
-        self.docs.append({"index": index, "id": id, "body": dict(body)})
+        _ = headers
+        self.docs.append(
+            {
+                "index": index,
+                "id": id,
+                "body": dict(body),
+                "params": dict(params or {}),
+            }
+        )
 
     def search(self, *, index: str, body: dict[str, Any]) -> dict[str, Any]:
         sid = body["query"]["term"]["session_id"]
@@ -78,7 +87,7 @@ class TestOpenSearchSessionConfig:
         assert got.system_prompt == "You are test."
         assert got.mcp_servers == cfg.mcp_servers
 
-        with pytest.raises(FileExistsError):
+        with pytest.raises(SessionExistsError):
             r.create(
                 session_id="sess-1",
                 system_prompt="other",

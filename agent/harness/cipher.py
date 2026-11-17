@@ -184,3 +184,24 @@ def decrypt_mcp_credentials(alias: str, ciphertext_b64: str) -> dict[str, str]:
     if not raw:
         raise ValueError("mcp_credentials is required when mcp_key_alias is set")
     return X25519SealedBoxCipher.from_alias(alias).decrypt_json(raw)
+
+
+def mcp_headers_from_sealed(
+    mcp_key_alias: str | None,
+    mcp_credentials: str | None,
+) -> dict[str, str]:
+    """Edge helper: sealed request fields → MCP header map.
+
+    Both absent → {}. One without the other → ValueError.
+    Call from API / LiveKit — not from TurnService.
+    """
+    alias = (mcp_key_alias or "").strip()
+    creds = (mcp_credentials or "").strip()
+    if not alias and not creds:
+        return {}
+    if not alias or not creds:
+        raise ValueError(
+            "mcp_key_alias and mcp_credentials must be sent together"
+        )
+    return decrypt_mcp_credentials(alias, creds)
+

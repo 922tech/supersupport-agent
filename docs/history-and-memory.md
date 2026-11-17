@@ -31,14 +31,16 @@ Append-only session snapshots — one new document per successful turn (never ov
 
 See also the short note in [harness-graph.md](./harness-graph.md#checkpoints-opensearch).
 
-## Session memory (files)
+## Session memory (OpenSearch append-only)
 
-| File | Scope | Written by |
-|------|--------|------------|
-| `USER.md` | per `user_id` | `memory_edit` (append/patch) |
-| `AGENT.md` | per `session_id` | `memory_edit` (append/patch) |
+USER notes (`target=user`, keyed by `user_id`) and AGENT notes (`target=agent`, keyed by `session_id`) live in OpenSearch index `supersupport_session_memory` (`OPENSEARCH_MEMORY_INDEX`).
+
+- **Write** (`memory_edit`): append a new document with `revision = latest+1` and the full markdown snapshot (never update-in-place).
+- **Read** (F1 / tools): latest revision by partition key.
+- No local `USER.md` / `AGENT.md` in the default path. Legacy `FileSessionMemoryRepository` remains for migration only.
 
 Shown at **F1**. Empty slots are still rendered so the prefix shape stays stable. Nest passes `userId` into the harness so USER notes and LTM share the same identity.
+
 
 ## Long-term memory (mem0)
 
@@ -57,3 +59,8 @@ reply returned to caller
 ```
 
 Related: [context-floors.md](./context-floors.md) (what the LLM sees), [harness-class-diagram.md](./harness-class-diagram.md) (types + sequence).
+
+## Session bootstrap (OpenSearch)
+
+`POST /v1/sessions` persists `SessionConfig` (`system_prompt` + `mcp_servers` name→URL map) in OpenSearch index `supersupport_sessions` (`OPENSEARCH_SESSION_INDEX`), append-only. Credentials are never stored here. Local `config.json` is no longer used.
+

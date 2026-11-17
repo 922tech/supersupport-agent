@@ -11,6 +11,7 @@ from langchain_core.tools import tool
 
 from harness.config import get_settings
 from harness.clients import get_history_repo, get_kb_retriever, get_memory_repo
+from harness.tools.ledger import ledger_get, ledger_set, ledger_unset
 from harness.turn_scope import active_session_id, active_user_id
 from harness.token_budget import TokenBudget
 
@@ -28,21 +29,20 @@ def _budget_for(target: str) -> int:
 
 
 def _ids_for(target: str) -> tuple[str, str] | str:
-    """Return (session_id, user_id) or an error JSON string."""
+    """Return (session_id, user_id) or an error JSON string.
+
+    USER.md and AGENT.md are both keyed by user_id (cross-session).
+    """
     session_id = active_session_id()
     user_id = active_user_id()
-    if target == "user":
-        if not user_id:
-            return json.dumps(
-                {
-                    "ok": False,
-                    "error": "NO_USER",
-                    "hint": "Internal: user id missing for USER.md",
-                }
-            )
-    elif not session_id:
+    if not user_id:
+        label = "USER.md" if target == "user" else "AGENT.md"
         return json.dumps(
-            {"ok": False, "error": "NO_SESSION", "hint": "Internal: session missing"}
+            {
+                "ok": False,
+                "error": "NO_USER",
+                "hint": f"Internal: user id missing for {label}",
+            }
         )
     return session_id or "", user_id
 
@@ -54,7 +54,7 @@ def memory_edit(
     text: str,
     find: str | None = None,
 ) -> str:
-    """Edit USER.md (target=user, durable per user across sessions) or AGENT.md (target=agent, per chat session).
+    """Edit USER.md (target=user) or AGENT.md (target=agent). Both are durable per user across sessions.
 
     op=append: append text at end.
     op=patch: replace exact substring `find` with `text` (find required, must be unique).
@@ -134,14 +134,14 @@ def memory_edit(
             "op": op,
             "tokens_used": used,
             "tokens_max": max_tokens,
-            "scope": "user" if target == "user" else "session",
+            "scope": "user",
         }
     )
 
 
 @tool
 def memory_read(target: Target) -> str:
-    """Read USER.md (per user across sessions) or AGENT.md (per chat session)."""
+    """Read USER.md or AGENT.md (both per user across sessions)."""
     ids = _ids_for(target)
     if isinstance(ids, str):
         return ""
@@ -258,7 +258,7 @@ def list_mcp_tools(server: str) -> str:
     `server` is a registered name or an http(s) MCP URL.
     Call this before call_mcp_tool when you need the exact tool names/arguments.
     """
-    from harness.mcp_client import get_mcp_client
+    from harness.tools.mcp_client import get_mcp_client
 
     client = get_mcp_client()
     name = (server or "").strip()
@@ -320,7 +320,7 @@ def call_mcp_tool(server: str, tool_name: str, arguments_json: str = "{}") -> st
         PendingConfirmation,
         needs_confirmation,
     )
-    from harness.mcp_client import get_mcp_client
+    from harness.tools.mcp_client import get_mcp_client
     from harness.turn_scope import active_approval_mode
 
     client = get_mcp_client()
@@ -364,6 +364,18 @@ def call_mcp_tool(server: str, tool_name: str, arguments_json: str = "{}") -> st
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"ok": False, "error": f"BAD_ARGUMENTS_JSON: {exc}"})
 
+    # Validate before pause/execute so bad args never create a confirmation.
+    try:
+        client.validate_tool_arguments(name, tool, args)
+    except ValueError as exc:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": "INVALID_ARGUMENTS",
+                "message": str(exc),
+            }
+        )
+
     category = client.classify_tool(name, tool)
     mode = active_approval_mode()
     if needs_confirmation(category, mode):
@@ -383,8 +395,13 @@ def call_mcp_tool(server: str, tool_name: str, arguments_json: str = "{}") -> st
         return json.dumps({"ok": False, "error": str(exc)})
 
 
+MEMORY_TOOL_NAMES = frozenset({"memory_edit", "memory_read"})
+
 CORE_TOOLS = [
     memory_edit,
+    ledger_get,
+    ledger_set,
+    ledger_unset,
     list_pages,
     retrieve_kb,
     search_session,
@@ -394,6 +411,12 @@ CORE_TOOLS = [
 ALL_TOOLS = CORE_TOOLS
 
 
-def get_agent_tools():
-    """Stable core tool list (MCP actions go through list/call_mcp_tool)."""
-    return list(CORE_TOOLS)
+def get_agent_tools(*, memory_enabled: bool = True):
+    """Core tool list; omit memory tools when session memory is disabled.
+
+    MCP actions stay on list/call_mcp_tool (allowlisted per turn via TurnScope).
+    """
+    tools = list(CORE_TOOLS)
+    if memory_enabled:
+        return tools
+    return [t for t in tools if getattr(t, "name", None) not in MEMORY_TOOL_NAMES]

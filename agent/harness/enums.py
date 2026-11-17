@@ -33,6 +33,7 @@ class StreamEventType(StrEnum):
     AUDIO_END = "audio.end"
     AUDIO_ABORT = "audio.abort"
     CONFIRMATION_REQUIRED = "confirmation_required"
+    TOOL_TIMED_OUT = "tool_timed_out"
     PAUSED = "paused"
     FINAL = "final"
     ERROR = "error"

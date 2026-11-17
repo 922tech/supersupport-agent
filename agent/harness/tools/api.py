@@ -8,7 +8,7 @@ from typing import Any
 from harness.enums import ApprovalMode
 from harness.hitl import ConfirmationRequired
 from harness.turn_scope import TurnScope, bind_turn_scope, make_turn_scope
-from harness.tools import get_agent_tools
+from harness.tools.catalog import get_agent_tools
 
 
 def _json_schema_for(tool) -> dict[str, Any]:
@@ -36,10 +36,18 @@ def _json_schema_for(tool) -> dict[str, Any]:
     return js
 
 
-def list_openai_tools() -> list[dict[str, Any]]:
-    """Realtime / ChatCompletions function tool definitions."""
+def list_openai_tools(*, memory_enabled: bool | None = None) -> list[dict[str, Any]]:
+    """Realtime / ChatCompletions function tool definitions.
+
+    When memory_enabled is omitted, use the bound TurnScope flag (default True).
+    """
+    if memory_enabled is None:
+        from harness.turn_scope import get_turn_scope
+
+        scope = get_turn_scope()
+        memory_enabled = True if scope is None else bool(scope.memory_enabled)
     out: list[dict[str, Any]] = []
-    for tool in get_agent_tools():
+    for tool in get_agent_tools(memory_enabled=bool(memory_enabled)):
         out.append(
             {
                 "type": "function",
@@ -61,7 +69,27 @@ def invoke_tool(
     turn_scope: TurnScope | None = None,
 ) -> str:
     """Run a harness tool by name with TurnScope bound."""
-    tools = {t.name: t for t in get_agent_tools()}
+    if turn_scope is not None:
+        scope = turn_scope
+    else:
+        memory_on = True
+        sid = (session_id or "").strip()
+        if sid:
+            from harness.session import get_harness_session
+
+            cfg = get_harness_session().get_session_config(sid)
+            if cfg is not None:
+                memory_on = bool(cfg.memory_enabled)
+        scope = make_turn_scope(
+            session_id=session_id,
+            user_id=user_id,
+            approval_mode=approval_mode,
+            memory_enabled=memory_on,
+        )
+    tools = {
+        t.name: t
+        for t in get_agent_tools(memory_enabled=bool(scope.memory_enabled))
+    }
     tool = tools.get((name or "").strip())
     if tool is None:
         return json.dumps(
@@ -72,11 +100,6 @@ def invoke_tool(
                 "tools": sorted(tools),
             }
         )
-    scope = turn_scope or make_turn_scope(
-        session_id=session_id,
-        user_id=user_id,
-        approval_mode=approval_mode,
-    )
     with bind_turn_scope(scope):
         args = arguments if isinstance(arguments, dict) else {}
         try:

@@ -117,7 +117,7 @@ class SupportAgentGraph:
         if not isinstance(last, AIMessage) or not last.tool_calls:
             return {}
 
-        tool_by_name = {t.name: t for t in self._tools}
+        tool_by_name = {t.name: t for t in self._tools_for_turn()}
         tool_messages: list[ToolMessage] = []
         for tc in last.tool_calls:
             name = str(tc.get("name") or "")
@@ -260,6 +260,23 @@ class SupportAgentGraph:
             "reply": reply or state.get("reply", ""),
         }
 
+    def _tools_for_turn(self):
+        """Core tools filtered by session memory flag (MCP still via meta-tools)."""
+        from harness.turn_scope import get_turn_scope
+
+        memory_on = True
+        scope = get_turn_scope()
+        if scope is not None:
+            memory_on = bool(scope.memory_enabled)
+        return get_agent_tools(memory_enabled=memory_on)
+
+    def _llm_for_turn(self):
+        tools = self._tools_for_turn()
+        # Reuse the pre-bound LLM when the full core set is active.
+        if len(tools) == len(self._tools):
+            return self._llm, tools
+        return self._llm_factory.create(tools=tools), tools
+
     def _stream_llm(
         self,
         lc_messages: list,
@@ -269,7 +286,8 @@ class SupportAgentGraph:
         accumulated: AIMessageChunk | None = None
         streamed = False
         tts = LiveTtsBridge(enabled=bool(tts_enabled.get()))
-        for chunk in self._llm.stream(lc_messages, config=config):
+        llm, _tools = self._llm_for_turn()
+        for chunk in llm.stream(lc_messages, config=config):
             if not isinstance(chunk, AIMessageChunk):
                 # Fallback: treat as a full message (non-streaming providers).
                 if isinstance(chunk, AIMessage):
@@ -340,7 +358,7 @@ class SupportAgentGraph:
             "search_session": "Searching earlier turns in this chat…",
             "list_mcp_tools": "Checking available MCP tools…",
             "call_mcp_tool": "Calling an MCP tool…",
-                                                                        "memory_edit": "Saving that to memory…",
+            "memory_edit": "Saving that to memory…",
             "memory_read": "Reading session memory…",
         }
         for n in names:
@@ -358,10 +376,11 @@ class SupportAgentGraph:
         user_text: str,
         *,
         user_id: str = "",
+        max_turns: int | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Single ReAct turn. Returns (reply, final state) for outbox persistence."""
         settings = get_settings()
-        uid = (user_id or settings.ltm_user_id or "").strip()
+        uid = (user_id or "").strip()
         with langfuse_turn(
             session_id=session_id,
             user_text=user_text,
@@ -370,6 +389,8 @@ class SupportAgentGraph:
             round_cfg = dict(lf_config or {})
             if round_cfg:
                 round_cfg["run_name"] = "react-round-1"
+            if max_turns is not None:
+                round_cfg["recursion_limit"] = int(max_turns)
             out = self._app.invoke(
                 {
                     "session_id": session_id,
@@ -420,7 +441,7 @@ class SupportAgentGraph:
     ) -> tuple[str, dict[str, Any]]:
         """Resume ReAct after HITL approve/reject ToolMessage is appended."""
         settings = get_settings()
-        uid = (user_id or settings.ltm_user_id or "").strip()
+        uid = (user_id or "").strip()
         with langfuse_turn(
             session_id=session_id,
             user_text=user_text,
@@ -449,6 +470,7 @@ class SupportAgentGraph:
                 "ltm",
                 "start_turns",
                 "compressed",
+                "compressed_through",
                 "middle_turns",
                 "tail_turns",
                 "datetime_line",

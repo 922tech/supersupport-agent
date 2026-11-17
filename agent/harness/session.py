@@ -18,20 +18,22 @@ from harness.clients import (
     get_history_repo,
     get_ltm_repo,
     get_memory_repo,
+    get_resume_claim_repo,
     get_session_config_repo,
 )
-from harness.config import get_settings
+from harness.config import MAX_VISIBLE_MESSAGES, get_settings
 from harness.enums import MCP_TOOLS_ALL, ApprovalMode, CheckpointStatus
 from harness.state import (
     AgentState,
     checkpoint_doc,
     floors_of,
 )
-from harness.hitl import PendingConfirmation
+from harness.hitl import PendingConfirmation, ResumeClaim
+from harness.compress_templates import CompressTemplates, validate_compress_templates
 from harness.context import ContextManager
 from harness.history_worker import HistoryJob, HistoryPersistWorker, HistoryRow
 from harness.ltm_worker import LtmJob, LtmUpdateWorker
-from harness.repos.checkpoint import CheckpointRepository
+from harness.repos.checkpoint import CheckpointRepository, ResumeClaimRepository
 from harness.repos.history import HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
@@ -66,6 +68,10 @@ def normalize_mcp_servers(raw: Mapping[str, Any] | None) -> dict[str, str]:
     return out
 
 
+class SessionExistsError(Exception):
+    """Session config already exists in the store (not a filesystem error)."""
+
+
 @dataclass
 class SessionConfig:
     """Durable session bootstrap (F0 + MCP endpoints). Credentials are per-call."""
@@ -73,24 +79,64 @@ class SessionConfig:
     session_id: str
     system_prompt: str = ""
     mcp_servers: dict[str, str] = field(default_factory=dict)
+    # Max visible user+assistant messages before turns are rejected.
+    max_messages: int = MAX_VISIBLE_MESSAGES
+    # When False: no USER/AGENT.md in context, no LTM fetch/enqueue, no memory_edit tool.
+    memory_enabled: bool = True
+    # Optional policy splice under the harness compression safety/preamble.
+    compress_prompt: str = ""
+    # Optional summarizer / F4 templates (empty field → prompts.py default).
+    compress: CompressTemplates = field(default_factory=CompressTemplates)
+    # Middle-window size before compression; 0 → server Settings.middle_n.
+    middle_n: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
             "system_prompt": self.system_prompt,
             "mcp_servers": dict(self.mcp_servers),
+            "max_messages": int(self.max_messages),
+            "memory_enabled": bool(self.memory_enabled),
+            "compress_prompt": self.compress_prompt or "",
+            "compress": self.compress.to_dict()
+            if isinstance(self.compress, CompressTemplates)
+            else CompressTemplates.from_dict(self.compress).to_dict(),
+            "middle_n": int(self.middle_n or 0),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SessionConfig:
         sid = normalize_session_id(str(data.get("session_id") or ""))
         servers_raw = data.get("mcp_servers")
+        raw_max = data.get("max_messages", MAX_VISIBLE_MESSAGES)
+        try:
+            max_messages = int(raw_max)
+        except (TypeError, ValueError):
+            max_messages = MAX_VISIBLE_MESSAGES
+        max_messages = max(1, max_messages)
+        mem_raw = data.get("memory_enabled", True)
+        if isinstance(mem_raw, str):
+            memory_enabled = mem_raw.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            memory_enabled = bool(mem_raw)
+        try:
+            middle_n = int(data.get("middle_n") or 0)
+        except (TypeError, ValueError):
+            middle_n = 0
+        middle_n = max(0, middle_n)
         return cls(
             session_id=sid,
             system_prompt=str(data.get("system_prompt") or ""),
             mcp_servers=normalize_mcp_servers(
                 servers_raw if isinstance(servers_raw, dict) else {}
             ),
+            max_messages=max_messages,
+            memory_enabled=memory_enabled,
+            compress_prompt=str(data.get("compress_prompt") or ""),
+            compress=CompressTemplates.from_dict(
+                data.get("compress") if isinstance(data.get("compress"), Mapping) else {}
+            ),
+            middle_n=middle_n,
         )
 
 
@@ -104,6 +150,7 @@ class HarnessSession:
         memory: SessionMemoryRepository | None = None,
         ltm: LongTermMemoryRepository | None = None,
         checkpoint: CheckpointRepository | None = None,
+        resume_claims: ResumeClaimRepository | None = None,
         history_worker: HistoryPersistWorker | None = None,
         ltm_worker: LtmUpdateWorker | None = None,
         checkpoint_worker: CheckpointPersistWorker | None = None,
@@ -114,6 +161,7 @@ class HarnessSession:
         self.memory = memory or get_memory_repo()
         self.ltm = ltm if ltm is not None else get_ltm_repo()
         self.checkpoint = checkpoint or get_checkpoint_repo()
+        self.resume_claims = resume_claims or get_resume_claim_repo()
         self.session_configs = session_configs or get_session_config_repo()
         self.history_worker = history_worker or HistoryPersistWorker(self.history)
         self.ltm_worker = ltm_worker or LtmUpdateWorker(self.ltm)
@@ -134,17 +182,55 @@ class HarnessSession:
         """Indexes + outbox workers (no graph / mem0 heavy init)."""
         self.history.ensure_ready()
         self.checkpoint.ensure_ready()
+        self.resume_claims.ensure_ready()
         self.memory.ensure_ready()
         self.session_configs.ensure_ready()
         self.history_worker.start()
         self.ltm_worker.start()
         self.checkpoint_worker.start()
 
-    def list_history(self, session_id: str):
+    def list_history(
+        self,
+        session_id: str,
+        *,
+        limit: int = 500,
+        offset: int = 0,
+        visible_only: bool = False,
+    ) -> tuple[list, int]:
+        sid = (session_id or "").strip()
+        if not sid:
+            return [], 0
+        return self.history.list_session(
+            sid, limit=limit, offset=offset, visible_only=visible_only
+        )
+
+    def search_history(
+        self,
+        session_id: str,
+        query: str,
+        *,
+        top_k: int = 5,
+        visible_only: bool = False,
+    ):
         sid = (session_id or "").strip()
         if not sid:
             return []
-        return self.history.list_session(sid)
+        return self.history.search_session(
+            sid, query, top_k=top_k, visible_only=visible_only
+        )
+
+    def visible_message_count(self, session_id: str) -> int:
+        _, total = self.list_history(session_id, limit=1, offset=0, visible_only=True)
+        return int(total)
+
+    def get_memory(self, target: str, *, session_id: str = "", user_id: str = "") -> str:
+        return self.memory.read(session_id or "", target, user_id=user_id or "")
+
+    def upsert_memory(
+        self, target: str, content: str, *, session_id: str = "", user_id: str = ""
+    ) -> str:
+        self.memory.write(session_id or "", target, content, user_id=user_id or "")
+        return self.memory.read(session_id or "", target, user_id=user_id or "")
 
     def voice_instructions(
         self,
@@ -175,7 +261,7 @@ class HarnessSession:
         approval_mode: ApprovalMode | str | None = None,
         turn_scope: Any | None = None,
     ) -> str:
-        from harness.tool_api import invoke_tool
+        from harness.tools import invoke_tool
 
         return invoke_tool(
             name,
@@ -218,7 +304,7 @@ class HarnessSession:
             )
 
         if rows:
-            self.history_worker.enqueue(HistoryJob(session_id=sid, rows=rows))
+            self.history_worker.enqueue(HistoryJob(session_id=sid, rows=rows, user_id=user_id or ""))
 
         if turn_out is not None:
             snap = self.checkpoint_snapshot(
@@ -234,15 +320,17 @@ class HarnessSession:
             )
 
         if not interrupted and user_text and reply_text:
-            self.enqueue_ltm(
-                sid,
-                user_id,
-                [
-                    {"role": "user", "content": user_text},
-                    {"role": "assistant", "content": reply_text},
-                ],
-                interrupted=interrupted,
-            )
+            cfg = self.get_session_config(sid)
+            if cfg is None or cfg.memory_enabled:
+                self.enqueue_ltm(
+                    sid,
+                    user_id,
+                    [
+                        {"role": "user", "content": user_text},
+                        {"role": "assistant", "content": reply_text},
+                    ],
+                    interrupted=interrupted,
+                )
 
     def checkpoint_snapshot(
         self,
@@ -431,9 +519,10 @@ class HarnessSession:
         *,
         interrupted: bool,
     ) -> None:
+        """Adds user & assistant(question & answer) messages to the long term memory"""
         _ = max(1, int(self._settings.ltm_every_n_turns))
         job = LtmJob(
-            user_id=user_id or self._settings.ltm_user_id,
+            user_id=user_id,
             session_id=session_id,
             messages=list(turn_messages),
         )
@@ -479,7 +568,8 @@ class HarnessSession:
             pending=pending.to_dict(),
             messages_json=messages_json,
         )
-        return self.checkpoint.append(sid, snap)
+        # refresh so Nest can approve as soon as paused is emitted
+        return self.checkpoint.append(sid, snap, refresh=True)
 
     def supersede_if_pending(self, session_id: str) -> bool:
         """If latest checkpoint is awaiting_confirmation, mark superseded. Returns True if did."""
@@ -493,12 +583,21 @@ class HarnessSession:
             return False
         snap = dict(latest)
         snap["status"] = str(CheckpointStatus.SUPERSEDED)
-        self.checkpoint.append(sid, snap)
+        self.checkpoint.append(sid, snap, refresh=True)
         return True
+
+    def get_confirmation_checkpoint(
+        self, session_id: str, confirmation_id: str
+    ) -> dict[str, Any] | None:
+        """Latest checkpoint for this confirmation_id (any status)."""
+        return self.checkpoint.get_latest_for_confirmation(
+            session_id, confirmation_id
+        )
 
     def get_pending_confirmation(
         self, session_id: str, confirmation_id: str
     ) -> tuple[dict[str, Any], PendingConfirmation] | None:
+        """Session-latest awaiting checkpoint matching confirmation_id."""
         sid = (session_id or "").strip()
         cid = (confirmation_id or "").strip()
         if not sid or not cid:
@@ -515,6 +614,42 @@ class HarnessSession:
             return None
         return latest, pending
 
+    def resolve_awaiting_confirmation(
+        self, session_id: str, confirmation_id: str
+    ) -> tuple[dict[str, Any], PendingConfirmation] | None:
+        """Single lookup for a resumable awaiting confirmation.
+
+        Prefers the checkpoint for this confirmation_id when it is still
+        awaiting; falls back to session-latest awaiting with the same cid
+        (covers index lag between the two queries).
+        """
+        sid = (session_id or "").strip()
+        cid = (confirmation_id or "").strip()
+        if not sid or not cid:
+            return None
+        snap = self.get_confirmation_checkpoint(sid, cid)
+        if snap and str(snap.get("status") or "") == str(
+            CheckpointStatus.AWAITING_CONFIRMATION
+        ):
+            pending = PendingConfirmation.from_dict(snap.get("pending") or {})
+            if pending is not None and pending.tool_name:
+                return snap, pending
+        return self.get_pending_confirmation(sid, cid)
+
+    def try_claim_resume(self, confirmation_id: str, session_id: str) -> bool:
+        claim = ResumeClaim.create(
+            confirmation_id=confirmation_id, session_id=session_id
+        )
+        return bool(self.resume_claims.try_claim(claim))
+
+    def get_resume_claim(self, confirmation_id: str) -> ResumeClaim | None:
+        raw = self.resume_claims.get(confirmation_id)
+        if raw is None:
+            return None
+        if isinstance(raw, ResumeClaim):
+            return raw
+        return ResumeClaim.from_dict(raw if isinstance(raw, dict) else None)
+
     def resolve_confirmation_checkpoint(
         self,
         session_id: str,
@@ -524,6 +659,7 @@ class HarnessSession:
         reply: str = "",
         turn_out: dict[str, Any] | None = None,
     ) -> None:
+        """Sync append so resume replay does not race the checkpoint outbox."""
         snap = self.checkpoint_snapshot(
             session_id,
             str(base.get("user_text") or ""),
@@ -534,11 +670,52 @@ class HarnessSession:
             status=status,
             confirmation_id=str(base.get("confirmation_id") or ""),
             pending={},
-            messages_json="",
+            messages_json=str(
+                (turn_out or {}).get("messages_json")
+                or base.get("messages_json")
+                or ""
+            ),
         )
-        self.checkpoint_worker.enqueue(
-            CheckpointJob(session_id=session_id, snapshot=snap)
-        )
+        self.checkpoint.append(session_id, snap, refresh=True)
+
+
+    def get_session_state(self, session_id: str) -> dict[str, Any] | None:
+        """Recoverable session runtime state (pending HITL, etc.).
+
+        Returns None if the session config does not exist.
+        ``pending`` is set only while latest checkpoint is awaiting_confirmation
+        and parses through PendingConfirmation (same rules as resume).
+        """
+        sid = (session_id or "").strip()
+        if not sid:
+            return None
+        cfg = self.get_session_config(sid)
+        if cfg is None:
+            return None
+        latest = self.checkpoint.get_latest(sid)
+        if not latest:
+            return {
+                "session_id": sid,
+                "status": "idle",
+                "confirmation_id": "",
+                "pending": None,
+            }
+        status = str(latest.get("status") or CheckpointStatus.COMPLETE)
+        cid = ""
+        pending = None
+        if status == str(CheckpointStatus.AWAITING_CONFIRMATION):
+            cid = str(latest.get("confirmation_id") or "")
+            pc = PendingConfirmation.from_dict(latest.get("pending") or {})
+            if pc is not None:
+                pending = pc.to_dict()
+                if not cid:
+                    cid = pc.confirmation_id
+        return {
+            "session_id": sid,
+            "status": status,
+            "confirmation_id": cid,
+            "pending": pending,
+        }
 
     def get_session_config(self, session_id: str) -> SessionConfig | None:
         return self.session_configs.get(session_id)
@@ -549,6 +726,11 @@ class HarnessSession:
         session_id: str,
         system_prompt: str,
         mcp_servers: dict[str, str] | None = None,
+        max_messages: int = MAX_VISIBLE_MESSAGES,
+        memory_enabled: bool = True,
+        compress_prompt: str = "",
+        compress: CompressTemplates | Mapping[str, Any] | None = None,
+        middle_n: int = 0,
         overwrite: bool = False,
     ) -> SessionConfig:
         """Bootstrap a session: F0 system_prompt + MCP server name→URL map."""
@@ -556,6 +738,11 @@ class HarnessSession:
             session_id=session_id,
             system_prompt=system_prompt,
             mcp_servers=mcp_servers,
+            max_messages=max_messages,
+            memory_enabled=memory_enabled,
+            compress_prompt=compress_prompt,
+            compress=compress,
+            middle_n=middle_n,
             overwrite=overwrite,
         )
 

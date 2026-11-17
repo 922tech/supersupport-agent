@@ -21,13 +21,17 @@ class ContextFloors(TypedDict, total=False):
     system: str
     user_md: str
     agent_md: str
-    ltm: str
+
     start_turns: str
     compressed: str
+    compressed_through: int
     middle_turns: str
-    tail_turns: str
-    datetime_line: str
+
     was_compressed: bool
+    
+    tail_turns: str
+    ltm: str
+    datetime_line: str
 
 
 # Derived from ContextFloors — do not hand-maintain a parallel list.
@@ -129,8 +133,15 @@ def checkpoint_doc(
         ),
         "was_compressed": bool(state.get("was_compressed")),
     }
+    through = state.get("compressed_through")
+    try:
+        doc["compressed_through"] = (
+            int(through) if through is not None and through != "" else -1
+        )
+    except (TypeError, ValueError):
+        doc["compressed_through"] = -1
     for k in CONTEXT_FLOOR_KEYS:
-        if k == "was_compressed":
+        if k in ("was_compressed", "compressed_through"):
             continue
         doc[k] = state.get(k) or ""
     # Defense in depth: never leak turn-scoped secrets into OpenSearch.

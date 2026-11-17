@@ -81,6 +81,87 @@ class PendingConfirmation:
         )
 
 
+@dataclass
+class ResumeClaim:
+    """Create-only claim that a confirmation_id resume was taken."""
+
+    confirmation_id: str
+    session_id: str
+    created_at: str
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        confirmation_id: str,
+        session_id: str,
+        created_at: str | None = None,
+    ) -> ResumeClaim:
+        from datetime import datetime, timezone
+
+        return cls(
+            confirmation_id=(confirmation_id or "").strip(),
+            session_id=(session_id or "").strip(),
+            created_at=created_at
+            or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> ResumeClaim | None:
+        if not raw or not isinstance(raw, dict):
+            return None
+        cid = str(raw.get("confirmation_id") or "").strip()
+        if not cid:
+            return None
+        return cls(
+            confirmation_id=cid,
+            session_id=str(raw.get("session_id") or "").strip(),
+            created_at=str(raw.get("created_at") or "").strip(),
+        )
+
+    def age_seconds(self, *, now: Any = None) -> float | None:
+        from datetime import datetime, timezone
+
+        raw = (self.created_at or "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        return max(0.0, (current - parsed).total_seconds())
+
+    def is_expired(self, ttl_seconds: float, *, now: Any = None) -> bool:
+        age = self.age_seconds(now=now)
+        if age is None:
+            return False
+        return age >= float(ttl_seconds)
+
+    @staticmethod
+    def timed_out_tool_payload(*, reason: str = "") -> str:
+        import json
+
+        msg = (reason or "").strip() or (
+            "This action timed out and may or may not have completed. "
+            "Please verify in the product before trying again."
+        )
+        return json.dumps(
+            {
+                "ok": False,
+                "error": "TIMED_OUT",
+                "message": msg,
+            }
+        )
+
+
 def normalize_tool_category(value: Any) -> ToolCategory:
     raw = str(value or "").strip().lower()
     for cat in ToolCategory:

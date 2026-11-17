@@ -45,6 +45,23 @@ def _ndjson(resp) -> list[dict[str, Any]]:
     return [json.loads(ln) for ln in lines]
 
 
+
+def _patch_resume_mcp(monkeypatch, mock_client):
+    """Resume constructs McpClient(servers=..., headers=...) directly."""
+    import harness.tools.mcp_client as mcp_mod
+
+    class _Fake:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def call_tool(self, *args, **kwargs):
+            return mock_client.call_tool(*args, **kwargs)
+
+        def validate_tool_arguments(self, *args, **kwargs):
+            return mock_client.validate_tool_arguments(*args, **kwargs)
+
+    monkeypatch.setattr(mcp_mod, "McpClient", _Fake)
+
 class TestChatTurnE2E:
     def test_session_then_complete_turn(self, api_client):
         client, turn_service, _kp = api_client
@@ -158,9 +175,7 @@ class TestChatTurnE2E:
         mock_client.call_tool.return_value = json.dumps(
             {"ok": True, "booked": True}
         )
-        monkeypatch.setattr(
-            "harness.turn.get_mcp_client", lambda: mock_client
-        )
+        _patch_resume_mcp(monkeypatch, mock_client)
 
         resume = client.post(
             "/v1/turn/resume",

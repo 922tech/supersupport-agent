@@ -9,7 +9,7 @@ from typing import Any, Literal
 import os
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import StreamingResponse
 from pydantic import (
@@ -34,7 +34,14 @@ from harness.enums import (  # noqa: E402
     CheckpointStatus,
     StreamEventType,
 )
+from harness.config import (  # noqa: E402
+    DEFAULT_MAX_MESSAGES,
+    DEFAULT_MAX_TURNS,
+    MAX_MESSAGES_LIMIT,
+    MAX_TURNS_LIMIT,
+)
 from harness.turn import TurnResult, get_turn_service, handle_turn  # noqa: E402
+from harness.cipher import mcp_headers_from_sealed  # noqa: E402
 
 API_TITLE = "SuperSupport Harness API"
 API_VERSION = "1.0.0"
@@ -117,7 +124,9 @@ class McpServers(RootModel[dict[str, str]]):
         return normalize_mcp_servers(v)
 
 
-class McpTools(RootModel[dict[str, list[str] | Literal["all"]] | Literal["all"] | None]):
+class McpTools(
+    RootModel[dict[str, list[str] | Literal["all"]] | Literal["all"] | None]
+):
     """Per-turn MCP allowlist.
 
     Accepted shapes:
@@ -153,7 +162,9 @@ class McpTools(RootModel[dict[str, list[str] | Literal["all"]] | Literal["all"] 
         return v
 
     @classmethod
-    def __get_pydantic_json_schema__(cls, core_schema: Any, handler: Any) -> dict[str, Any]:
+    def __get_pydantic_json_schema__(
+        cls, core_schema: Any, handler: Any
+    ) -> dict[str, Any]:
         return {
             "title": "McpTools",
             "description": (
@@ -202,6 +213,7 @@ class TurnRequest(BaseModel):
                     "mcp_key_alias": "voice-1",
                     "mcp_credentials": "<base64-sealed-headers-json>",
                     "speak": True,
+                    "max_turns": DEFAULT_MAX_TURNS,
                 }
             ]
         }
@@ -211,7 +223,9 @@ class TurnRequest(BaseModel):
     session_id: str | None = Field(
         default=None, description="Existing session id; created if omitted."
     )
-    user_id: str | None = Field(default=None, description="End-user id for LTM/history.")
+    user_id: str | None = Field(
+        default=None, description="End-user id for LTM/history."
+    )
     approval_mode: ApprovalMode | None = Field(
         default=None,
         description="`confirm` (HITL) or `auto`. Defaults from server settings.",
@@ -233,11 +247,90 @@ class TurnRequest(BaseModel):
         default=False, description="Prior turn was barge-in interrupted."
     )
     speak: bool = Field(default=True, description="Enable TTS audio on stream.")
+    max_turns: int = Field(
+        default=DEFAULT_MAX_TURNS,
+        ge=1,
+        le=MAX_TURNS_LIMIT,
+        description=(
+            "Max agent/tool graph steps for this turn "
+            f"(1-{MAX_TURNS_LIMIT}; values above the limit are rejected)."
+        ),
+    )
 
 
 class TurnResponse(BaseModel):
     reply: str
     session_id: str
+    status: str = Field(
+        default=str(CheckpointStatus.COMPLETE),
+        description="complete | awaiting_confirmation | …",
+    )
+    confirmation_id: str = Field(
+        default="",
+        description="Set when status is awaiting_confirmation.",
+    )
+    pending: dict[str, Any] | None = Field(
+        default=None,
+        description="Pending MCP confirmation payload when paused.",
+    )
+
+
+class CompressTemplatesIn(BaseModel):
+    """
+    Optional prompts for history compression. Leave empty to use defaults.
+  ┌──────┬────────────────────────────────────────────────┬────────────────────────────────────────────────────┐
+  │ Fiel │ Role                                           │ When used                                          │
+  │ d    │                                                │                                                    │
+  ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
+  │ prea │ Extra system text for the summarizer (“who you │ Every compress call                                │
+  │ mble │ are / how to write”). Stacked after safety.    │                                                    │
+  ├──────┼───────────────────────────────────────────────┼────────────────────────────────────────────────────┤
+  │ fres │ User prompt for a new note. Needs {content}    │ Default path now — single-shot with no prior       │
+  │ h    │ and {template}.                                │                                                    │
+  ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
+  │ upda │ User prompt for merging into an old note.      │ Only if something still passes a non-empty prior   │
+  │ te   │ Needs {content}, {template}, {bounded_prior}.  │ into summarize (production fold_middle does not)   │
+  ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
+  │ sect │ The required heading layout plugged in as      │ Every compress call (via fresh or update)          │
+  │ ions │ {template}. Needs {summary_budget}.            │                                                    │
+  ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
+  │ hand │ How the finished note is shown to the main     │ After compress, when F4 is injected into context   │
+  │ off  │ agent (not the summarizer). Needs {summary}.   │                                                    │
+  └──────┴────────────────────────────────────────────────┴────────────────────────────────────────────────────┘
+    """
+
+    preamble: str = Field(
+        default="",
+        description="Extra system text for the summarizer. Empty = default.",
+    )
+    fresh: str = Field(
+        default="",
+        description=(
+            "Prompt used when writing a new compressed note. "
+            "Needs {content} and {template}. Empty = default."
+        ),
+    )
+    update: str = Field(
+        default="",
+        description=(
+            "Prompt for merging into an old note (usually unused). "
+            "Needs {content}, {template}, {bounded_prior}. Empty = default."
+        ),
+    )
+    sections: str = Field(
+        default="",
+        description=(
+            "Headings the summary must follow (via {template}). "
+            "Needs {summary_budget}. Empty = default."
+        ),
+    )
+    handoff: str = Field(
+        default="",
+        description=(
+            "How the compressed note is shown to the main agent. "
+            "Needs {summary}. Empty = default."
+        ),
+    )
 
 
 class CreateSessionRequest(BaseModel):
@@ -248,10 +341,19 @@ class CreateSessionRequest(BaseModel):
             "examples": [
                 {
                     "system_prompt": "You are SuperSupport for Acme.",
-                    "mcp_servers": {
-                        "intro-calls": "https://mcp.example/intro/mcp"
-                    },
+                    "mcp_servers": {"intro-calls": "https://mcp.example/intro/mcp"},
                     "session_id": "sess_123",
+                    "max_messages": DEFAULT_MAX_MESSAGES,
+                    "memory_enabled": True,
+                    "compress_prompt": "",
+                    "compress": {
+                        "preamble": "",
+                        "fresh": "",
+                        "update": "",
+                        "sections": "",
+                        "handoff": "",
+                    },
+                    "middle_n": 0,
                 }
             ]
         }
@@ -265,11 +367,77 @@ class CreateSessionRequest(BaseModel):
     session_id: str | None = Field(
         default=None, description="Optional stable id; UUID if omitted."
     )
+    max_messages: int = Field(
+        default=DEFAULT_MAX_MESSAGES,
+        ge=1,
+        le=MAX_MESSAGES_LIMIT,
+        description=(
+            "Max visible user+assistant messages for this session "
+            f"(1-{MAX_MESSAGES_LIMIT}); turns fail once the cap is reached."
+        ),
+    )
+    memory_enabled: bool = Field(
+        default=True,
+        description=(
+            "When false, disables LTM load/enqueue and the memory_edit tool "
+            "for this session (USER.md / AGENT.md not injected)."
+        ),
+    )
+    compress_prompt: str = Field(
+        default="",
+        description=(
+            "Optional policy splice under the harness compression safety/preamble. "
+            "Empty means no policy splice."
+        ),
+    )
+    compress: CompressTemplatesIn = Field(
+        default_factory=CompressTemplatesIn,
+        description=(
+            "Optional summarizer / F4 templates (preamble, fresh, update, sections, "
+            "handoff). Empty field uses the harness default from prompts.py."
+        ),
+    )
+    middle_n: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Middle-window size before history compression. "
+            "0 uses the server default Settings.middle_n."
+        ),
+    )
 
 
 class CreateSessionResponse(BaseModel):
     session_id: str
     mcp_servers: McpServers
+    max_messages: int = DEFAULT_MAX_MESSAGES
+    memory_enabled: bool = True
+    compress_prompt: str = ""
+    compress: CompressTemplatesIn = Field(default_factory=CompressTemplatesIn)
+    middle_n: int = 0
+
+
+class SessionStateResponse(BaseModel):
+    """Recoverable runtime state for a session (HITL pause, etc.).
+
+    Extra agent-state fields can be added here later without a new route.
+    """
+
+    session_id: str
+    status: str = Field(
+        description=(
+            "`idle` (no checkpoint yet), `awaiting_confirmation`, "
+            "`complete`, `superseded`, or other checkpoint status."
+        ),
+    )
+    confirmation_id: str = Field(
+        default="",
+        description="Set when status is awaiting_confirmation.",
+    )
+    pending: dict[str, Any] | None = Field(
+        default=None,
+        description=("Pending tool confirmation payload when paused; otherwise null."),
+    )
 
 
 class HistoryMessageOut(BaseModel):
@@ -283,6 +451,48 @@ class HistoryMessageOut(BaseModel):
 class HistoryResponse(BaseModel):
     session_id: str
     messages: list[HistoryMessageOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class HistorySearchHit(BaseModel):
+    turn_index: int
+    role: str
+    content: str
+    turn_id: str
+    created_at: str
+    score: float
+
+
+class HistorySearchResponse(BaseModel):
+    session_id: str
+    query: str
+    hits: list[HistorySearchHit]
+
+
+class MemoryResponse(BaseModel):
+    target: Literal["user", "agent"]
+    content: str
+    user_id: str | None = None
+    session_id: str | None = None
+
+
+class MemoryUpsertRequest(BaseModel):
+    target: Literal["user", "agent"] = Field(
+        description="user = USER.md; agent = AGENT.md. Both keyed by user_id (cross-session)."
+    )
+    content: str = Field(
+        description="Full markdown body to store as the latest revision."
+    )
+    user_id: str | None = Field(
+        default=None,
+        description="Required for both targets (USER.md and AGENT.md are per-user).",
+    )
+    session_id: str | None = Field(
+        default=None,
+        description="Optional last-touch session id (not the memory key).",
+    )
 
 
 class ToolCallRequest(BaseModel):
@@ -315,6 +525,7 @@ class TurnResumeRequest(BaseModel):
                     "decision": "approve",
                     "mcp_key_alias": "voice-1",
                     "mcp_credentials": "<base64-sealed-headers-json>",
+                    "arguments": {"when": "friday"},
                 }
             ]
         }
@@ -335,7 +546,14 @@ class TurnResumeRequest(BaseModel):
         default=None,
         description="Re-send sealed headers JSON each resume (never stored).",
     )
+    arguments: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Optional key/value tool args on approve; omit to use pending.arguments."
+        ),
+    )
     speak: bool = True
+
 
 @app.on_event("startup")
 def on_startup() -> None:
@@ -344,6 +562,15 @@ def on_startup() -> None:
     warn_if_nonstandard_llm_provider()
     get_turn_service().ensure_ready()
 
+
+
+def _mcp_headers_or_400(alias: str | None, credentials: str | None) -> dict[str, str]:
+    from fastapi import HTTPException
+
+    try:
+        return mcp_headers_from_sealed(alias, credentials)
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 @app.get("/health", operation_id="health", summary="Liveness", tags=["meta"])
 def health():
@@ -360,6 +587,7 @@ def health():
 def turn(req: TurnRequest):
     from fastapi import HTTPException
 
+    mcp_headers = _mcp_headers_or_400(req.mcp_key_alias, req.mcp_credentials)
     try:
         result = handle_turn(
             req.text,
@@ -368,15 +596,20 @@ def turn(req: TurnRequest):
             approval_mode=req.approval_mode,
             locale=req.locale,
             mcp_tools=req.mcp_tools.root,  # type: ignore[arg-type]
-            mcp_key_alias=req.mcp_key_alias,
-            mcp_credentials=req.mcp_credentials,
+            mcp_headers=mcp_headers,
             interrupted=req.interrupted,
             speak=req.speak,
+            max_turns=req.max_turns,
         )
-    except (ValueError, FileNotFoundError) as exc:
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return TurnResponse(reply=result.reply, session_id=result.session_id)
-
+    return TurnResponse(
+        reply=result.reply,
+        session_id=result.session_id,
+        status=str(result.status),
+        confirmation_id=result.confirmation_id or "",
+        pending=result.pending or None,
+    )
 
 
 @app.post(
@@ -387,6 +620,7 @@ def turn(req: TurnRequest):
 )
 def turn_stream(req: TurnRequest):
     """NDJSON: status/token + live TTS audio chunks, then final reply."""
+    mcp_headers = _mcp_headers_or_400(req.mcp_key_alias, req.mcp_credentials)
 
     def gen():
         q: queue.Queue = queue.Queue()
@@ -425,6 +659,7 @@ def turn_stream(req: TurnRequest):
 
         def worker() -> None:
             try:
+
                 def on_confirmation(pending: dict) -> None:
                     q.put(
                         {
@@ -440,10 +675,10 @@ def turn_stream(req: TurnRequest):
                     approval_mode=req.approval_mode,
                     locale=req.locale,
                     mcp_tools=req.mcp_tools.root,  # type: ignore[arg-type]
-                    mcp_key_alias=req.mcp_key_alias,
-                    mcp_credentials=req.mcp_credentials,
+                    mcp_headers=mcp_headers,
                     interrupted=req.interrupted,
                     speak=req.speak,
+                    max_turns=req.max_turns,
                     on_status=on_status,
                     on_token=on_token,
                     on_token_clear=on_token_clear,
@@ -497,20 +732,32 @@ def create_session(req: CreateSessionRequest):
 
     from fastapi import HTTPException
 
+    from harness.session import SessionExistsError
+
     sid = (req.session_id or "").strip() or str(uuid.uuid4())
     try:
         cfg = get_turn_service().session.create_session(
             session_id=sid,
             system_prompt=req.system_prompt,
             mcp_servers=req.mcp_servers.root,
+            max_messages=req.max_messages,
+            memory_enabled=req.memory_enabled,
+            compress_prompt=req.compress_prompt,
+            compress=req.compress.model_dump(),
+            middle_n=req.middle_n,
         )
-    except FileExistsError as exc:
+    except SessionExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return CreateSessionResponse(
         session_id=cfg.session_id,
         mcp_servers=McpServers(cfg.mcp_servers),
+        max_messages=cfg.max_messages,
+        memory_enabled=cfg.memory_enabled,
+        compress_prompt=cfg.compress_prompt,
+        compress=CompressTemplatesIn(**cfg.compress.to_dict()),
+        middle_n=int(cfg.middle_n or 0),
     )
 
 
@@ -530,7 +777,29 @@ def get_session(session_id: str):
     return CreateSessionResponse(
         session_id=cfg.session_id,
         mcp_servers=McpServers(cfg.mcp_servers),
+        max_messages=cfg.max_messages,
+        memory_enabled=cfg.memory_enabled,
+        compress_prompt=cfg.compress_prompt,
+        compress=CompressTemplatesIn(**cfg.compress.to_dict()),
+        middle_n=int(cfg.middle_n or 0),
     )
+
+
+@app.get(
+    "/v1/sessions/{session_id}/state",
+    response_model=SessionStateResponse,
+    operation_id="get_session_state",
+    summary="Get recoverable session runtime state",
+    tags=["sessions"],
+)
+def get_session_state(session_id: str):
+    """Return live session state (e.g. pending HITL after refresh)."""
+    from fastapi import HTTPException
+
+    state = get_turn_service().session.get_session_state(session_id)
+    if state is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    return SessionStateResponse(**state)
 
 
 @app.get(
@@ -540,8 +809,14 @@ def get_session(session_id: str):
     summary="List session history",
     tags=["sessions"],
 )
-def session_history(session_id: str):
-    msgs = get_turn_service().list_history(session_id)
+def session_history(
+    session_id: str,
+    limit: int = Query(50, ge=1, le=500, description="Page size."),
+    offset: int = Query(0, ge=0, description="Number of messages to skip."),
+):
+    msgs, total = get_turn_service().session.list_history(
+        session_id, limit=limit, offset=offset, visible_only=True
+    )
     return HistoryResponse(
         session_id=session_id,
         messages=[
@@ -554,6 +829,108 @@ def session_history(session_id: str):
             )
             for m in msgs
         ],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.get(
+    "/v1/sessions/{session_id}/history/search",
+    response_model=HistorySearchResponse,
+    operation_id="session_history_search",
+    summary="Search session history",
+    tags=["sessions"],
+)
+def session_history_search(
+    session_id: str,
+    q: str = Query(..., min_length=1, description="Full-text query or ref=<turn_id>."),
+    top_k: int = Query(5, ge=1, le=20, description="Max hits to return."),
+):
+    hits = get_turn_service().session.search_history(
+        session_id, q, top_k=top_k, visible_only=True
+    )
+    return HistorySearchResponse(
+        session_id=session_id,
+        query=q,
+        hits=[
+            HistorySearchHit(
+                turn_index=m.turn_index,
+                role=m.role,
+                content=m.content,
+                turn_id=m.turn_id,
+                created_at=m.created_at,
+                score=score,
+            )
+            for m, score in hits
+        ],
+    )
+
+
+@app.get(
+    "/v1/memory",
+    response_model=MemoryResponse,
+    operation_id="get_memory",
+    summary="Fetch latest USER/AGENT memory",
+    tags=["memory"],
+)
+def get_memory(
+    target: Literal["user", "agent"] = Query(...),
+    user_id: str | None = Query(default=None),
+    session_id: str | None = Query(default=None),
+):
+    from fastapi import HTTPException
+
+    if not (user_id or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="user_id required when target=user or target=agent",
+        )
+    try:
+        content = get_turn_service().session.get_memory(
+            target,
+            session_id=session_id or "",
+            user_id=user_id or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return MemoryResponse(
+        target=target,
+        content=content,
+        user_id=user_id,
+        session_id=session_id,
+    )
+
+
+@app.put(
+    "/v1/memory",
+    response_model=MemoryResponse,
+    operation_id="upsert_memory",
+    summary="Upsert USER/AGENT memory (append revision)",
+    tags=["memory"],
+)
+def upsert_memory(req: MemoryUpsertRequest):
+    from fastapi import HTTPException
+
+    if not (req.user_id or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail="user_id required when target=user or target=agent",
+        )
+    try:
+        content = get_turn_service().session.upsert_memory(
+            req.target,
+            req.content,
+            session_id=req.session_id or "",
+            user_id=req.user_id or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return MemoryResponse(
+        target=req.target,
+        content=content,
+        user_id=req.user_id,
+        session_id=req.session_id,
     )
 
 
@@ -565,6 +942,20 @@ def session_history(session_id: str):
 )
 def turn_resume(req: TurnResumeRequest):
     """Approve or reject a paused MCP confirmation; NDJSON like /v1/turn/stream."""
+    from fastapi import HTTPException
+
+    mcp_headers = _mcp_headers_or_400(req.mcp_key_alias, req.mcp_credentials)
+
+    # Empty {} is treated as "no override" (same as omit) — skip schema check.
+    if (req.decision or "").strip().lower() == "approve" and req.arguments:
+        try:
+            get_turn_service().validate_resume_arguments(
+                req.session_id,
+                req.confirmation_id,
+                req.arguments,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     def gen():
         q: queue.Queue = queue.Queue()
@@ -608,8 +999,8 @@ def turn_resume(req: TurnResumeRequest):
                     req.confirmation_id,
                     decision=req.decision,
                     reject_reason=req.reject_reason,
-                    mcp_key_alias=req.mcp_key_alias,
-                    mcp_credentials=req.mcp_credentials,
+                    mcp_headers=mcp_headers,
+                    arguments=req.arguments,
                     speak=req.speak,
                     on_status=on_status,
                     on_token=on_token,
@@ -619,6 +1010,20 @@ def turn_resume(req: TurnResumeRequest):
                     on_audio_end=on_audio_end,
                     on_audio_abort=on_audio_abort,
                 )
+                if getattr(result, "timed_out", False):
+                    q.put(
+                        {
+                            "type": StreamEventType.TOOL_TIMED_OUT,
+                            "session_id": result.session_id,
+                            "confirmation_id": result.confirmation_id
+                            or req.confirmation_id,
+                            "message": result.timeout_message
+                            or (
+                                "This action timed out and may or may not "
+                                "have completed. Please verify before retrying."
+                            ),
+                        }
+                    )
                 if result.status == CheckpointStatus.AWAITING_CONFIRMATION:
                     q.put(
                         {
@@ -664,7 +1069,7 @@ def turn_resume(req: TurnResumeRequest):
     tags=["tools"],
 )
 def list_tools():
-    from harness.tool_api import list_openai_tools
+    from harness.tools import list_openai_tools
 
     return {"tools": list_openai_tools()}
 
@@ -677,7 +1082,7 @@ def list_tools():
     tags=["tools"],
 )
 def call_tool(req: ToolCallRequest):
-    from harness.tool_api import invoke_tool
+    from harness.tools import invoke_tool
 
     name = (req.name or "").strip()
     output = invoke_tool(
@@ -688,6 +1093,7 @@ def call_tool(req: ToolCallRequest):
     )
     return ToolCallResponse(name=name, output=output)
 
-if __name__ == '__main__':
-    logging.getLogger('langfuse').setLevel(logging.DEBUG)
-    logging.getLogger('mem0').setLevel(logging.DEBUG)
+
+if __name__ == "__main__":
+    logging.getLogger("langfuse").setLevel(logging.DEBUG)
+    logging.getLogger("mem0").setLevel(logging.DEBUG)

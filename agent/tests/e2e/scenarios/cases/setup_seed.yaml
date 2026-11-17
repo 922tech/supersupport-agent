@@ -1,0 +1,48 @@
+meta:
+  id: setup-seed-yaml
+  title: Controlled setup via YAML
+  tags: [gate1, mock, risk-read]
+  risk: read
+  description: Declarative World seed (ledger + history + compressed checkpoint).
+
+setup:
+  user_id: qa-user-scen-seed-yaml
+  system_prompt: You are the QA harness agent.
+  middle_n: 4
+  max_messages: 100
+  memory_enabled: true
+  approval_mode: confirm
+  mcp_tools: all
+  mcp_auth: false
+  seed:
+    ledger:
+      - key: ticket
+        value: T-9
+        description: open ticket
+    history:
+      - role: user
+        content: my ticket is T-9
+        turn_index: 0
+      - role: assistant
+        content: noted, ticket T-9 is on file
+        turn_index: 0
+    checkpoint:
+      status: complete
+      turn_index: 0
+      user_text: my ticket is T-9
+      reply: noted, ticket T-9 is on file
+      was_compressed: true
+      compressed_through: 0
+      compressed: "User reported ticket T-9; assistant acknowledged."
+
+expect:
+  state:
+    checkpoint_status: [complete]
+    was_compressed: true
+    ledger:
+      ticket: T-9
+  trajectory: {}
+
+run:
+  llm: mock
+  repeats: 1

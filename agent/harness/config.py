@@ -11,6 +11,32 @@ from pathlib import Path
 from harness.enums import ApprovalMode
 
 
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, value)
+
+
+# Hard caps / defaults — override via env (also mirrored on Settings).
+MAX_VISIBLE_MESSAGES = _env_int("MAX_VISIBLE_MESSAGES", 100)
+MAX_MESSAGES_LIMIT = MAX_VISIBLE_MESSAGES
+DEFAULT_MAX_MESSAGES = min(
+    _env_int("DEFAULT_MAX_MESSAGES", MAX_VISIBLE_MESSAGES),
+    MAX_MESSAGES_LIMIT,
+)
+MAX_TURNS_LIMIT = _env_int("MAX_TURNS_LIMIT", 50)
+DEFAULT_MAX_TURNS = min(
+    _env_int("DEFAULT_MAX_TURNS", 25),
+    MAX_TURNS_LIMIT,
+)
+LEDGER_MAX_ENTRIES = _env_int("LEDGER_MAX_ENTRIES", 50)
+LEDGER_MAX_VALUE_CHARS = _env_int("LEDGER_MAX_VALUE_CHARS", 200)
+LEDGER_MAX_DESCRIPTION_CHARS = _env_int("LEDGER_MAX_DESCRIPTION_CHARS", 300)
+LEDGER_MAX_NOTE_CHARS = _env_int("LEDGER_MAX_NOTE_CHARS", 200)
+
+
 @dataclass(frozen=True)
 class Settings:
     openrouter_api_key: str
@@ -36,20 +62,30 @@ class Settings:
     opensearch_checkpoint_index: str
     opensearch_memory_index: str
     opensearch_session_index: str
+    opensearch_resume_claim_index: str
+    opensearch_ledger_index: str
     session_data_dir: Path
+    ledger_max_entries: int = 50
+    ledger_max_value_chars: int = 200
+    ledger_max_description_chars: int = 300
+    ledger_max_note_chars: int = 200
+    max_visible_messages: int = 100
+    default_max_messages: int = 100
+    max_turns_limit: int = 50
+    default_max_turns: int = 25
     # context budgets (approx tokens ~ chars/4)
+    resume_claim_ttl_seconds: int = 300
     budget_system: int = 800
     budget_user_md: int = 600
     budget_agent_md: int = 600
     budget_start_turns: int = 1200
-    budget_compressed: int = 800
+    budget_compressed: int = 1200
     budget_middle_turns: int = 1500
     budget_tail_turns: int = 2500
     budget_ltm: int = 600
-    ltm_user_id: str = "supersupport-default-user"
     ltm_every_n_turns: int = 1
     judge_max_rounds: int = 2
-    budget_total: int = 8500
+    budget_total: int = 8900
     start_n: int = 2
     middle_n: int = 4
     tail_n: int = 6
@@ -127,11 +163,25 @@ class Settings:
             opensearch_session_index=os.getenv(
                 "OPENSEARCH_SESSION_INDEX", "supersupport_sessions"
             ),
+            opensearch_resume_claim_index=os.getenv(
+                "OPENSEARCH_RESUME_CLAIM_INDEX", "supersupport_resume_claims"
+            ),
+            opensearch_ledger_index=os.getenv(
+                "OPENSEARCH_LEDGER_INDEX", "supersupport_session_ledger"
+            ),
+            ledger_max_entries=LEDGER_MAX_ENTRIES,
+            ledger_max_value_chars=LEDGER_MAX_VALUE_CHARS,
+            ledger_max_description_chars=LEDGER_MAX_DESCRIPTION_CHARS,
+            ledger_max_note_chars=LEDGER_MAX_NOTE_CHARS,
+            max_visible_messages=MAX_VISIBLE_MESSAGES,
+            default_max_messages=DEFAULT_MAX_MESSAGES,
+            max_turns_limit=MAX_TURNS_LIMIT,
+            default_max_turns=DEFAULT_MAX_TURNS,
+            resume_claim_ttl_seconds=max(
+                1, int(os.getenv("RESUME_CLAIM_TTL_SECONDS", "300"))
+            ),
             session_data_dir=Path(
                 os.getenv("SESSION_DATA_DIR", str(default_sessions))
-            ),
-            ltm_user_id=os.getenv(
-                "LTM_USER_ID", "supersupport-default-user"
             ),
             ltm_every_n_turns=int(os.getenv("LTM_EVERY_N_TURNS", "1")),
             judge_max_rounds=int(os.getenv("JUDGE_MAX_ROUNDS", "2")),

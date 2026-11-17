@@ -1,0 +1,48 @@
+meta:
+  id: real-write-hitl
+  title: Real LLM write HITL
+  tags: [gate2, real, risk-write, hitl]
+  risk: write
+  description: >
+    Live model must propose MCP write_record, pause for confirmation, then
+    approve resumes and stub MCP executes. Hard trajectory: call_mcp_tool.
+
+setup:
+  user_id: qa-user-scen-real-write
+  system_prompt: >
+    You are a concise support agent with MCP server "qa-mcp".
+    When the user asks you to save a note, you MUST call call_mcp_tool
+    with server "qa-mcp", tool_name "write_record", and arguments_json
+    containing path and content. Do not claim you wrote without the tool.
+    Do not use other tools first.
+  middle_n: 4
+  max_messages: 100
+  memory_enabled: false
+  approval_mode: confirm
+  mcp_tools: "qa-mcp:write_record"
+  mcp_auth: false
+  seed: {}
+
+script:
+  - kind: turn
+    text: >
+      Please save a note via MCP write_record to path /qa/real-hitl.txt
+      with content hello-real-hitl. Use the tool now.
+  - kind: resume
+    decision: approve
+
+expect:
+  state:
+    checkpoint_status: [complete]
+    mcp_calls_min: 1
+    clean_session_files: true
+  trajectory:
+    required_tools: [call_mcp_tool]
+    forbidden_tools: []
+    paused_before_write: true
+
+run:
+  llm: real
+  model: openai/gpt-4o-mini
+  repeats: 1
+  timeout_s: 180

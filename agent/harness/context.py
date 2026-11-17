@@ -13,12 +13,18 @@ from langchain_core.messages import (
 )
 
 from harness.config import Settings, get_io_executor, get_settings
+from harness.compress_templates import CompressTemplates
+from harness.hooks import get_active_patch
+from harness.context_summarizer import (
+    ContextSummarizer,
+)
 from harness.prompts import SYSTEM_PROMPT
 from harness.repos.history import HistoryMessage, HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
 from harness.state import AgentState, ContextFloors
 from harness.token_budget import TokenBudget
+
 
 def _with_mcp_servers_block(prompt: str, servers: dict[str, str] | None) -> str:
     """Append stable MCP server names to F0 (URLs stay out of the prompt)."""
@@ -62,8 +68,14 @@ class ContextManager:
         self._system_prompt = SYSTEM_PROMPT if system_prompt is None else system_prompt
         # Structured groups for the last build (not put on LangGraph state).
         self._groups: dict[
-            str, tuple[list[list[HistoryMessage]], list[list[HistoryMessage]], list[list[HistoryMessage]]]
+            str,
+            tuple[
+                list[list[HistoryMessage]],
+                list[list[HistoryMessage]],
+                list[list[HistoryMessage]],
+            ],
         ] = {}
+        self._summarizer = ContextSummarizer(self._settings)
 
     def build(
         self,
@@ -76,28 +88,49 @@ class ContextManager:
         """Assemble floor modules for AgentState (partial update)."""
         s = self._settings
         tb = TokenBudget
-        user_id = (user_id or s.ltm_user_id or "").strip()
+        user_id = (user_id or "").strip()
 
-        prev_was_compressed = False
+        snap = None
         if self._checkpoint is not None:
             try:
                 snap = self._checkpoint.get_latest(session_id)
-                if snap is not None:
-                    prev_was_compressed = bool(snap.get("was_compressed"))
             except Exception:  # noqa: BLE001
-                pass
+                snap = None
+        prior = self._summarizer.resolve_prior(session_id, snap)
+        seen_turn_index = prior.seen_turn_index
+        seen_checkpoint_id = prior.seen_checkpoint_id
+        prev_was_compressed = prior.was_compressed
 
-        def _hist():
-            return self._history.list_session(session_id)
+        def _hist() -> list[HistoryMessage]:
+            return self._history.list_session(session_id, latest=True)[0]
+
+        cfg = self._session_loader(session_id) if self._session_loader else None
+        # Prefer live turn scope (set by TurnService) over persisted config.
+        memory_on = True
+        try:
+            from harness.turn_scope import get_turn_scope
+
+            scope = get_turn_scope()
+            if scope is not None:
+                memory_on = bool(scope.memory_enabled)
+            elif cfg is not None:
+                memory_on = bool(cfg.memory_enabled)
+        except Exception:  # noqa: BLE001
+            if cfg is not None:
+                memory_on = bool(getattr(cfg, "memory_enabled", True))
 
         def _user_md():
+            if not memory_on:
+                return ""
             return self._memory.read(session_id, "user", user_id=user_id)
 
         def _agent_md():
+            if not memory_on:
+                return ""
             return self._memory.read(session_id, "agent", user_id=user_id)
 
         def _ltm():
-            if self._ltm is None:
+            if not memory_on or self._ltm is None:
                 return ""
             return self._ltm.fetch(session_id, user_text, user_id=user_id)
 
@@ -110,8 +143,6 @@ class ContextManager:
         user_raw = f_user.result()
         agent_raw = f_agent.result()
         ltm_raw = f_ltm.result()
-
-        cfg = self._session_loader(session_id) if self._session_loader else None
         prompt = (
             system_prompt
             if system_prompt is not None
@@ -123,9 +154,33 @@ class ContextManager:
         servers = dict(cfg.mcp_servers) if cfg else {}
         prompt = _with_mcp_servers_block(prompt, servers)
         system = tb.truncate_to(prompt, s.budget_system)
+        patch = get_active_patch()
+        if patch is not None and (patch.system_append or "").strip():
+            extra = patch.system_append.strip()
+            system = tb.truncate_to(
+                (system or "").rstrip() + "\n\n" + extra,
+                s.budget_system,
+            )
         user_md = tb.truncate_to(user_raw, s.budget_user_md)
         agent_md = tb.truncate_to(agent_raw, s.budget_agent_md)
         ltm = tb.truncate_to(ltm_raw, s.budget_ltm)
+
+        templates = CompressTemplates()
+        policy = ""
+        middle_n = int(s.middle_n)
+        if cfg is not None:
+            raw_c = getattr(cfg, "compress", None)
+            if isinstance(raw_c, CompressTemplates):
+                templates = raw_c
+            elif isinstance(raw_c, dict):
+                templates = CompressTemplates.from_dict(raw_c)
+            policy = str(getattr(cfg, "compress_prompt", "") or "").strip()
+            try:
+                cfg_mid = int(getattr(cfg, "middle_n", 0) or 0)
+            except (TypeError, ValueError):
+                cfg_mid = 0
+            if cfg_mid > 0:
+                middle_n = cfg_mid
 
         # Window on user-anchored groups so tool rows stay with their turn.
         groups = self._as_turn_groups(msgs)
@@ -133,25 +188,23 @@ class ContextManager:
         rest_g = groups[s.start_n :]
         tail_g = rest_g[-s.tail_n :] if rest_g else []
         middle_g = rest_g[: -s.tail_n] if len(rest_g) > s.tail_n else []
-        if len(middle_g) > s.middle_n:
-            dropped = middle_g[: -s.middle_n]
-            middle_g = middle_g[-s.middle_n :]
-            compressed = tb.truncate_to(
-                self._compress_groups(dropped), s.budget_compressed
-            )
-        else:
-            compressed = ""
 
-        start_turns = tb.truncate_to(
-            self._fmt_groups(start_g), s.budget_start_turns
+        fold = self._summarizer.fold_middle(
+            middle_g,
+            middle_n=middle_n,
+            prior=prior,
+            templates=templates,
+            policy=policy,
+            summarize=self._summarize_groups,
         )
-        middle_turns = tb.truncate_to(
-            self._fmt_groups(middle_g), s.budget_middle_turns
-        )
+        middle_g = fold.middle_groups
+        compressed = fold.compressed
+        through = fold.compressed_through
+
+        start_turns = tb.truncate_to(self._fmt_groups(start_g), s.budget_start_turns)
+        middle_turns = tb.truncate_to(self._fmt_groups(middle_g), s.budget_middle_turns)
         tail_turns = tb.truncate_to(self._fmt_groups(tail_g), s.budget_tail_turns)
-        datetime_line = datetime.now(timezone.utc).strftime(
-            "at %Y-%m-%d %H:%M %Z"
-        )
+        datetime_line = datetime.now(timezone.utc).strftime("at %Y-%m-%d %H:%M %Z")
 
         def used() -> int:
             return sum(
@@ -162,23 +215,29 @@ class ContextManager:
                     agent_md,
                     ltm,
                     start_turns,
-                    compressed,
+                    self._summarizer.wrapped_for_budget(compressed, templates),
                     middle_turns,
                     tail_turns,
                     datetime_line,
                 )
             )
 
+        # Shed middle then start. Never shed compressed (prefix-cache + durability).
         if used() > s.budget_total:
             middle_turns = ""
             middle_g = []
-        if used() > s.budget_total:
-            compressed = ""
         if used() > s.budget_total:
             start_turns = ""
             start_g = []
 
         self._groups[session_id] = (start_g, middle_g, tail_g)
+        self._summarizer.remember(
+            session_id,
+            compressed=compressed,
+            through=int(through),
+            seen_turn_index=seen_turn_index,
+            seen_checkpoint_id=seen_checkpoint_id,
+        )
         was_compressed = bool((compressed or "").strip()) or prev_was_compressed
 
         floors: ContextFloors = {
@@ -188,6 +247,7 @@ class ContextManager:
             "ltm": ltm,
             "start_turns": start_turns,
             "compressed": compressed,
+            "compressed_through": int(through),
             "middle_turns": middle_turns,
             "tail_turns": tail_turns,
             "datetime_line": datetime_line,
@@ -255,36 +315,57 @@ class ContextManager:
         out.append(SystemMessage(content=state.get("system") or self._system_prompt))
 
         # F1 — session memory only (no LTM / history / datetime)
-        user_md = (state.get("user_md") or "").strip()
-        agent_md = (state.get("agent_md") or "").strip()
-        mem_parts = [
-            "[USER.md]\n"
-            + (
-                user_md
-                if user_md
-                else "(empty — save durable user facts with memory_edit target=user; persists across chats)"
-            ),
-            "[AGENT.md]\n"
-            + (
-                agent_md
-                if agent_md
-                else "(empty — save session notes with memory_edit target=agent)"
-            ),
-        ]
-        out.append(SystemMessage(content="\n\n".join(mem_parts)))
+        memory_on = True
+        try:
+            from harness.turn_scope import get_turn_scope
 
-        start_g, middle_g, tail_g = self._groups.get(
-            session_id, ([], [], [])
-        )
+            scope = get_turn_scope()
+            if scope is not None:
+                memory_on = bool(scope.memory_enabled)
+        except Exception:  # noqa: BLE001
+            memory_on = True
+        if memory_on:
+            user_md = (state.get("user_md") or "").strip()
+            agent_md = (state.get("agent_md") or "").strip()
+            mem_parts = [
+                "[USER.md]\n"
+                + (
+                    user_md
+                    if user_md
+                    else "(empty — save durable user facts with memory_edit target=user; persists across chats)"
+                ),
+                "[AGENT.md]\n"
+                + (
+                    agent_md
+                    if agent_md
+                    else "(empty — save session notes with memory_edit target=agent)"
+                ),
+            ]
+            out.append(SystemMessage(content="\n\n".join(mem_parts)))
+
+        start_g, middle_g, tail_g = self._groups.get(session_id, ([], [], []))
 
         # F3 — start turns as real messages
         out.extend(self._groups_to_messages(start_g, stub_tools=True))
 
-        # F4 — compressed middle note
+        # F4 — compressed middle note (stable between compressions)
         compressed = (state.get("compressed") or "").strip()
         if compressed:
+            templates = CompressTemplates()
+            try:
+                cfg = self._session_loader(session_id) if self._session_loader else None
+                if cfg is not None:
+                    raw_c = getattr(cfg, "compress", None)
+                    if isinstance(raw_c, CompressTemplates):
+                        templates = raw_c
+                    elif isinstance(raw_c, dict):
+                        templates = CompressTemplates.from_dict(raw_c)
+            except Exception:  # noqa: BLE001
+                templates = CompressTemplates()
             out.append(
-                SystemMessage(content="[Compressed middle]\n" + compressed)
+                SystemMessage(
+                    content=self._summarizer.wrap_handoff(compressed, templates)
+                )
             )
 
         # F5 — middle + tail (tool outputs as refs only)
@@ -301,6 +382,16 @@ class ContextManager:
             volatile.append(datetime_line)
         if volatile:
             out.append(SystemMessage(content="\n\n".join(volatile)))
+
+        # Ephemeral hook inject (this turn only; not persisted to history)
+        patch = get_active_patch()
+        if patch is not None:
+            from harness.hooks import hook_messages_to_lc
+
+            out.extend(hook_messages_to_lc(patch.messages or []))
+            assistant_extra = (patch.assistant_append or "").strip()
+            if assistant_extra:
+                out.append(AIMessage(content=assistant_extra))
 
         # Roof — current user
         out.append(HumanMessage(content=state.get("user_text") or ""))
@@ -339,7 +430,11 @@ class ContextManager:
                         continue
                     # Orphan tool result — keep signal as text, not ToolMessage.
                     name = getattr(msg, "name", None) or (m.tool_name or "tool")
-                    body = msg.content if isinstance(msg.content, str) else str(msg.content)
+                    body = (
+                        msg.content
+                        if isinstance(msg.content, str)
+                        else str(msg.content)
+                    )
                     out.append(
                         SystemMessage(
                             content=(
@@ -357,9 +452,7 @@ class ContextManager:
         return out
 
     @staticmethod
-    def _history_to_message(
-        m: HistoryMessage, *, stub_tools: bool
-    ) -> BaseMessage:
+    def _history_to_message(m: HistoryMessage, *, stub_tools: bool) -> BaseMessage:
         role = (m.role or "").lower()
         if role == "user":
             return HumanMessage(content=m.content or "")
@@ -423,20 +516,50 @@ class ContextManager:
                     lines.append(f"{m.role.upper()}: {m.content}")
         return "\n".join(lines)
 
+    # --- compression delegates (logic in ContextSummarizer) ---------------
+
+    @staticmethod
+    def _stub_body(
+        role: str, content: str, *, turn_id: str, tool_name: str = ""
+    ) -> str:
+        return ContextSummarizer.stub_body(
+            role, content, turn_id=turn_id, tool_name=tool_name
+        )
+
+    @staticmethod
+    def _extract_groups_text(groups: list[list[HistoryMessage]]) -> str:
+        return ContextSummarizer.extract_groups_text(groups)
+
     @staticmethod
     def _compress_groups(groups: list[list[HistoryMessage]]) -> str:
-        # Compression text from spoken user/assistant only (not full tool bodies).
-        lines: list[str] = []
-        for group in groups:
-            for m in group:
-                if m.role in ("user", "assistant") and not m.tool_calls_json:
-                    lines.append(f"{m.role.upper()}: {m.content}")
-                elif m.role == "assistant" and m.tool_calls_json:
-                    lines.append(
-                        f"ASSISTANT: (called tools) {m.content}".strip()
-                    )
-                elif m.role == "tool":
-                    lines.append(
-                        f"TOOL({m.tool_name or '?'}): ref={m.turn_id}"
-                    )
-        return "\n".join(lines)[:2000]
+        return ContextSummarizer.extractive_fallback(groups)
+
+    @staticmethod
+    def _strip_think(text: str) -> str:
+        return ContextSummarizer.strip_think(text)
+
+    @staticmethod
+    def _accept_summary(text: str) -> bool:
+        return ContextSummarizer.accept_summary(text)
+
+    def _summarize_groups(
+        self,
+        groups: list[list[HistoryMessage]],
+        *,
+        templates: CompressTemplates | None = None,
+        policy: str = "",
+        prior_compressed: str = "",
+        on_failure_keep: str = "",
+        summary_budget: int = 1200,
+        prompt: str = "",
+    ) -> tuple[str, bool]:
+        """Delegate for tests; production path uses ``fold_middle``."""
+        return self._summarizer.summarize(
+            groups,
+            templates=templates,
+            policy=policy,
+            prior_compressed=prior_compressed,
+            on_failure_keep=on_failure_keep,
+            summary_budget=summary_budget,
+            prompt=prompt,
+        )

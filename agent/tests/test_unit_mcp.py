@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from api.main import McpServers, McpTools
 from harness.cipher import X25519SealedBoxCipher, encrypt_mcp_credentials
 from harness.enums import MCP_TOOLS_ALL
-from harness.mcp_client import get_mcp_client
+from harness.tools.mcp_client import get_mcp_client
 from harness.session import normalize_mcp_servers
 from harness.state import checkpoint_doc
 from harness.turn import _headers_from_encrypted

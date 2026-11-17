@@ -55,6 +55,23 @@ def _ensure_session(client, sid: str) -> None:
     assert r.status_code == 200, r.text
 
 
+
+def _patch_resume_mcp(monkeypatch, mock_client):
+    """Resume constructs McpClient(servers=..., headers=...) directly."""
+    import harness.tools.mcp_client as mcp_mod
+
+    class _Fake:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def call_tool(self, *args, **kwargs):
+            return mock_client.call_tool(*args, **kwargs)
+
+        def validate_tool_arguments(self, *args, **kwargs):
+            return mock_client.validate_tool_arguments(*args, **kwargs)
+
+    monkeypatch.setattr(mcp_mod, "McpClient", _Fake)
+
 class TestChatBranchesE2E:
     def test_empty_utterance(self, api_client):
         client, turn_service, _kp = api_client
@@ -133,7 +150,7 @@ class TestChatBranchesE2E:
         assert _event(_ndjson(paused), StreamEventType.PAUSED)
 
         mock_client = MagicMock()
-        monkeypatch.setattr("harness.turn.get_mcp_client", lambda: mock_client)
+        _patch_resume_mcp(monkeypatch, mock_client)
 
         resume = client.post(
             "/v1/turn/resume",
@@ -227,7 +244,7 @@ class TestMcpToolGateInTurnScope:
 
     def test_tool_not_available_this_turn(self, monkeypatch):
         mock = MagicMock()
-        monkeypatch.setattr("harness.mcp_client.get_mcp_client", lambda: mock)
+        monkeypatch.setattr("harness.tools.mcp_client.get_mcp_client", lambda: mock)
         scope = make_turn_scope(
             session_id="s",
             mcp_tools={"intro-calls": ["book_slot"]},
@@ -250,7 +267,7 @@ class TestMcpToolGateInTurnScope:
     def test_write_tool_pauses_under_confirm(self, monkeypatch):
         mock = MagicMock()
         mock.classify_tool.return_value = ToolCategory.WRITE
-        monkeypatch.setattr("harness.mcp_client.get_mcp_client", lambda: mock)
+        monkeypatch.setattr("harness.tools.mcp_client.get_mcp_client", lambda: mock)
         scope = make_turn_scope(
             session_id="s",
             approval_mode=ApprovalMode.CONFIRM,
@@ -273,7 +290,7 @@ class TestMcpToolGateInTurnScope:
         mock = MagicMock()
         mock.classify_tool.return_value = ToolCategory.WRITE
         mock.call_tool.return_value = json.dumps({"ok": True})
-        monkeypatch.setattr("harness.mcp_client.get_mcp_client", lambda: mock)
+        monkeypatch.setattr("harness.tools.mcp_client.get_mcp_client", lambda: mock)
         scope = make_turn_scope(
             session_id="s",
             approval_mode=ApprovalMode.AUTO,
@@ -295,7 +312,7 @@ class TestMcpToolGateInTurnScope:
         mock = MagicMock()
         mock.classify_tool.return_value = ToolCategory.READ
         mock.call_tool.return_value = json.dumps({"ok": True, "slots": []})
-        monkeypatch.setattr("harness.mcp_client.get_mcp_client", lambda: mock)
+        monkeypatch.setattr("harness.tools.mcp_client.get_mcp_client", lambda: mock)
         scope = make_turn_scope(
             session_id="s",
             approval_mode=ApprovalMode.CONFIRM,

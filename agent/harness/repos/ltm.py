@@ -112,12 +112,11 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
             "version": "v1.1",
         }
         logger.info(
-            "mem0 client: index=%s host=%s:%s ltm_model=%s user=%s",
+            "mem0 client: index=%s host=%s:%s ltm_model=%s",
             s.opensearch_mem0_index,
             s.opensearch_host,
             s.opensearch_port,
             ltm_model,
-            s.ltm_user_id,
         )
         return Memory.from_config(config)
 
@@ -137,7 +136,7 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
         q = (query or "").strip()
         if not q:
             return ""
-        uid = (user_id or self._settings.ltm_user_id or "").strip()
+        uid = (user_id or "").strip()
         if not uid:
             return ""
         try:
@@ -169,11 +168,11 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
         *,
         user_id: str = "",
     ) -> None:
-        """Extract memories for the given user_id (falls back to LTM_USER_ID)."""
+        """Extract memories for the given user_id."""
         if not messages:
             logger.info("mem0 remember skipped: empty messages session=%s", session_id)
             return
-        uid = (user_id or self._settings.ltm_user_id or "").strip()
+        uid = (user_id or "").strip()
         if not uid:
             logger.info("mem0 remember skipped: empty user_id session=%s", session_id)
             return

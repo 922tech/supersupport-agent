@@ -10,20 +10,36 @@
         "type": "string"
       },
       "CreateSessionRequest": {
-        "description": "Bootstrap session: F0 system prompt + MCP name→URL map.",
+        "description": "Bootstrap session: F0 system prompt + MCP name\u2192URL map.",
         "examples": [
           {
+            "max_messages": 100,
             "mcp_servers": {
               "intro-calls": "https://mcp.example/intro/mcp"
             },
+            "memory_enabled": true,
             "session_id": "sess_123",
             "system_prompt": "You are SuperSupport for Acme."
           }
         ],
         "properties": {
+          "max_messages": {
+            "default": 100,
+            "description": "Max visible user+assistant messages for this session (1-100); turns fail once the cap is reached.",
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Max Messages",
+            "type": "integer"
+          },
           "mcp_servers": {
             "$ref": "#/components/schemas/McpServers",
             "description": "MCP registry `{name: http(s) URL}`. Creds are per turn."
+          },
+          "memory_enabled": {
+            "default": true,
+            "description": "When false, disables LTM load/enqueue and the memory_edit tool for this session (USER.md / AGENT.md not injected).",
+            "title": "Memory Enabled",
+            "type": "boolean"
           },
           "session_id": {
             "anyOf": [
@@ -51,8 +67,18 @@
       },
       "CreateSessionResponse": {
         "properties": {
+          "max_messages": {
+            "default": 100,
+            "title": "Max Messages",
+            "type": "integer"
+          },
           "mcp_servers": {
             "$ref": "#/components/schemas/McpServers"
+          },
+          "memory_enabled": {
+            "default": true,
+            "title": "Memory Enabled",
+            "type": "boolean"
           },
           "session_id": {
             "title": "Session Id",
@@ -114,12 +140,90 @@
       },
       "HistoryResponse": {
         "properties": {
+          "limit": {
+            "title": "Limit",
+            "type": "integer"
+          },
           "messages": {
             "items": {
               "$ref": "#/components/schemas/HistoryMessageOut"
             },
             "title": "Messages",
             "type": "array"
+          },
+          "offset": {
+            "title": "Offset",
+            "type": "integer"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_id",
+          "messages",
+          "total",
+          "limit",
+          "offset"
+        ],
+        "title": "HistoryResponse",
+        "type": "object"
+      },
+      "HistorySearchHit": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "turn_id": {
+            "title": "Turn Id",
+            "type": "string"
+          },
+          "turn_index": {
+            "title": "Turn Index",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "turn_index",
+          "role",
+          "content",
+          "turn_id",
+          "created_at",
+          "score"
+        ],
+        "title": "HistorySearchHit",
+        "type": "object"
+      },
+      "HistorySearchResponse": {
+        "properties": {
+          "hits": {
+            "items": {
+              "$ref": "#/components/schemas/HistorySearchHit"
+            },
+            "title": "Hits",
+            "type": "array"
+          },
+          "query": {
+            "title": "Query",
+            "type": "string"
           },
           "session_id": {
             "title": "Session Id",
@@ -128,16 +232,17 @@
         },
         "required": [
           "session_id",
-          "messages"
+          "query",
+          "hits"
         ],
-        "title": "HistoryResponse",
+        "title": "HistorySearchResponse",
         "type": "object"
       },
       "McpServers": {
         "additionalProperties": {
           "type": "string"
         },
-        "description": "Session MCP registry: `{name: http(s) URL}`.\n\nCredentials are **not** here — send sealed `mcp_credentials` per turn/resume.",
+        "description": "Session MCP registry: `{name: http(s) URL}`.\n\nCredentials are **not** here \u2014 send sealed `mcp_credentials` per turn/resume.",
         "examples": [
           {
             "intro-calls": "https://mcp.example/intro/mcp"
@@ -191,6 +296,136 @@
           {}
         ],
         "title": "McpTools"
+      },
+      "MemoryResponse": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "target": {
+            "enum": [
+              "user",
+              "agent"
+            ],
+            "title": "Target",
+            "type": "string"
+          },
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "User Id"
+          }
+        },
+        "required": [
+          "target",
+          "content"
+        ],
+        "title": "MemoryResponse",
+        "type": "object"
+      },
+      "MemoryUpsertRequest": {
+        "properties": {
+          "content": {
+            "description": "Full markdown body to store as the latest revision.",
+            "title": "Content",
+            "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Required when target=agent.",
+            "title": "Session Id"
+          },
+          "target": {
+            "description": "user = USER.md notes (keyed by user_id); agent = AGENT.md (keyed by session_id).",
+            "enum": [
+              "user",
+              "agent"
+            ],
+            "title": "Target",
+            "type": "string"
+          },
+          "user_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Required when target=user.",
+            "title": "User Id"
+          }
+        },
+        "required": [
+          "target",
+          "content"
+        ],
+        "title": "MemoryUpsertRequest",
+        "type": "object"
+      },
+      "SessionStateResponse": {
+        "description": "Recoverable runtime state for a session (HITL pause, etc.).\n\nExtra agent-state fields can be added here later without a new route.",
+        "properties": {
+          "confirmation_id": {
+            "default": "",
+            "description": "Set when status is awaiting_confirmation.",
+            "title": "Confirmation Id",
+            "type": "string"
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pending tool confirmation payload when paused; otherwise null.",
+            "title": "Pending"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "status": {
+            "description": "`idle` (no checkpoint yet), `awaiting_confirmation`, `complete`, `superseded`, or other checkpoint status.",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "status"
+        ],
+        "title": "SessionStateResponse",
+        "type": "object"
       },
       "ToolCallRequest": {
         "properties": {
@@ -263,6 +498,7 @@
         "examples": [
           {
             "approval_mode": "confirm",
+            "max_turns": 25,
             "mcp_credentials": "<base64-sealed-headers-json>",
             "mcp_key_alias": "voice-1",
             "mcp_tools": {
@@ -305,6 +541,14 @@
             ],
             "description": "BCP-47 locale hint.",
             "title": "Locale"
+          },
+          "max_turns": {
+            "default": 25,
+            "description": "Max agent/tool graph steps for this turn (1-50; values above the limit are rejected).",
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Max Turns",
+            "type": "integer"
           },
           "mcp_credentials": {
             "anyOf": [
@@ -395,9 +639,12 @@
         "type": "object"
       },
       "TurnResumeRequest": {
-        "description": "Approve/reject a paused turn.\n\n`mcp_tools` / `mcp_servers` come from checkpoint / session — not this body.\nRe-send sealed `mcp_credentials` when the paused turn had MCP auth.",
+        "description": "Approve/reject a paused turn.\n\n`mcp_tools` / `mcp_servers` come from checkpoint / session \u2014 not this body.\nRe-send sealed `mcp_credentials` when the paused turn had MCP auth.",
         "examples": [
           {
+            "arguments": {
+              "when": "friday"
+            },
             "confirmation_id": "cnf_abc",
             "decision": "approve",
             "mcp_credentials": "<base64-sealed-headers-json>",
@@ -406,6 +653,18 @@
           }
         ],
         "properties": {
+          "arguments": {
+            "anyOf": [
+              {
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional key/value tool args on approve; omit to use pending.arguments.",
+            "title": "Arguments"
+          },
           "confirmation_id": {
             "title": "Confirmation Id",
             "type": "string"
@@ -509,7 +768,7 @@
     }
   },
   "info": {
-    "description": "HTTP harness for text turns, HITL resume, session bootstrap, and tools.\n\n**MCP**\n- `POST /v1/sessions` — register `mcp_servers` `{name: http(s) URL}` + F0 `system_prompt`\n- Each turn / resume — sealed `mcp_credentials` (X25519) by `mcp_key_alias`; never stored\n- `mcp_tools` — per-turn allowlist (`\"all\"` | `{server: \"all\"|[tools]}`)\n",
+    "description": "HTTP harness for text turns, HITL resume, session bootstrap, and tools.\n\n**MCP**\n- `POST /v1/sessions` \u2014 register `mcp_servers` `{name: http(s) URL}` + F0 `system_prompt`\n- Each turn / resume \u2014 sealed `mcp_credentials` (X25519) by `mcp_key_alias`; never stored\n- `mcp_tools` \u2014 per-turn allowlist (`\"all\"` | `{server: \"all\"|[tools]}`)\n",
     "title": "SuperSupport Harness API",
     "version": "1.0.0"
   },
@@ -531,6 +790,123 @@
         "summary": "Liveness",
         "tags": [
           "meta"
+        ]
+      }
+    },
+    "/v1/memory": {
+      "get": {
+        "operationId": "get_memory",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "enum": [
+                "user",
+                "agent"
+              ],
+              "title": "Target",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "user_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "User Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Fetch latest USER/AGENT memory",
+        "tags": [
+          "memory"
+        ]
+      },
+      "put": {
+        "operationId": "upsert_memory",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryUpsertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Upsert USER/AGENT memory (append revision)",
+        "tags": [
+          "memory"
         ]
       }
     },
@@ -629,6 +1005,33 @@
               "title": "Session Id",
               "type": "string"
             }
+          },
+          {
+            "description": "Page size.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "description": "Page size.",
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Number of messages to skip.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "description": "Number of messages to skip.",
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -654,6 +1057,117 @@
           }
         },
         "summary": "List session history",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/history/search": {
+      "get": {
+        "operationId": "session_history_search",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Full-text query or ref=<turn_id>.",
+            "in": "query",
+            "name": "q",
+            "required": true,
+            "schema": {
+              "description": "Full-text query or ref=<turn_id>.",
+              "minLength": 1,
+              "title": "Q",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Max hits to return.",
+            "in": "query",
+            "name": "top_k",
+            "required": false,
+            "schema": {
+              "default": 5,
+              "description": "Max hits to return.",
+              "maximum": 20,
+              "minimum": 1,
+              "title": "Top K",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistorySearchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Search session history",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/state": {
+      "get": {
+        "description": "Return live session state (e.g. pending HITL after refresh).",
+        "operationId": "get_session_state",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionStateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get recoverable session runtime state",
         "tags": [
           "sessions"
         ]

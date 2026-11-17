@@ -23,7 +23,7 @@ class OpenRouterChatFactory:
         temperature: float = 0.4,
     ) -> Any:
         s = self._settings
-        http_client = httpx.Client(proxy=s.http_proxy, timeout=120.0)
+        http_client = httpx.Client(proxy=(s.http_proxy or None), timeout=120.0)
         llm = ChatOpenAI(
             api_key=SecretStr(s.openrouter_api_key),
             model=model or s.openrouter_model,

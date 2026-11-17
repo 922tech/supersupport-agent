@@ -22,6 +22,7 @@ class HistoryMessage:
     content: str
     turn_id: str
     created_at: str
+    user_id: str = ""
     tool_name: str = ""
     tool_call_id: str = ""
     tool_calls_json: str = ""
@@ -43,10 +44,19 @@ class HistoryRepository(ABC):
         tool_call_id: str = "",
         tool_calls_json: str = "",
         turn_index: int | None = None,
+        user_id: str = "",
     ) -> HistoryMessage: ...
 
     @abstractmethod
-    def list_session(self, session_id: str) -> list[HistoryMessage]: ...
+    def list_session(
+        self,
+        session_id: str,
+        *,
+        limit: int = 500,
+        offset: int = 0,
+        visible_only: bool = False,
+        latest: bool = False,
+    ) -> tuple[list[HistoryMessage], int]: ...
 
     @abstractmethod
     def next_turn_index(self, session_id: str) -> int: ...
@@ -58,7 +68,12 @@ class HistoryRepository(ABC):
 
     @abstractmethod
     def search_session(
-        self, session_id: str, query: str, *, top_k: int = 5
+        self,
+        session_id: str,
+        query: str,
+        *,
+        top_k: int = 5,
+        visible_only: bool = False,
     ) -> list[tuple[HistoryMessage, float]]:
         """Full-text search within one session. Returns (message, score) hits."""
         ...
@@ -92,6 +107,14 @@ class OpenSearchHistoryRepository(HistoryRepository):
             self._client.indices.create(index=self.index, body=self._index_body())
             logger.info("Created OpenSearch index %s", self.index)
         else:
+            # Existing deploys: add user_id if missing (idempotent put_mapping).
+            try:
+                self._client.indices.put_mapping(
+                    index=self.index,
+                    body={"properties": {"user_id": {"type": "keyword"}}},
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("history put_mapping user_id failed: %s", exc)
             logger.info("OpenSearch index %s already exists", self.index)
         self._ready = True
 
@@ -108,6 +131,7 @@ class OpenSearchHistoryRepository(HistoryRepository):
             "mappings": {
                 "properties": {
                     "session_id": {"type": "keyword"},
+                    "user_id": {"type": "keyword"},
                     "turn_id": {"type": "keyword"},
                     "turn_index": {"type": "integer"},
                     "role": {"type": "keyword"},
@@ -156,6 +180,7 @@ class OpenSearchHistoryRepository(HistoryRepository):
         tool_call_id: str = "",
         tool_calls_json: str = "",
         turn_index: int | None = None,
+        user_id: str = "",
     ) -> HistoryMessage:
         self.ensure_ready()
         idx = (
@@ -165,8 +190,10 @@ class OpenSearchHistoryRepository(HistoryRepository):
         )
         turn_id = str(uuid.uuid4())
         created_at = datetime.now(timezone.utc).isoformat()
+        uid = (user_id or "").strip()
         doc = {
             "session_id": session_id,
+            "user_id": uid,
             "turn_id": turn_id,
             "turn_index": idx,
             "role": role,
@@ -184,6 +211,7 @@ class OpenSearchHistoryRepository(HistoryRepository):
             content=content,
             turn_id=turn_id,
             created_at=created_at,
+            user_id=uid,
             tool_name=tool_name or "",
             tool_call_id=tool_call_id or "",
             tool_calls_json=tool_calls_json or "",
@@ -197,25 +225,110 @@ class OpenSearchHistoryRepository(HistoryRepository):
             content=s.get("content", ""),
             turn_id=s.get("turn_id", ""),
             created_at=s.get("created_at", ""),
+            user_id=s.get("user_id", "") or "",
             tool_name=s.get("tool_name", "") or "",
             tool_call_id=s.get("tool_call_id", "") or "",
             tool_calls_json=s.get("tool_calls_json", "") or "",
         )
 
-    def list_session(self, session_id: str) -> list[HistoryMessage]:
+    @staticmethod
+    def _is_visible(msg: HistoryMessage) -> bool:
+        """User-facing turns only: user/assistant text, no tools or tool-call rows."""
+        if msg.role not in ("user", "assistant"):
+            return False
+        if msg.tool_calls_json:
+            return False
+        return True
+
+    def list_session(
+        self,
+        session_id: str,
+        *,
+        limit: int = 500,
+        offset: int = 0,
+        visible_only: bool = False,
+        latest: bool = False,
+    ) -> tuple[list[HistoryMessage], int]:
         self.ensure_ready()
+        size = max(1, min(int(limit), 500))
+        frm = max(0, int(offset))
+        order = "desc" if latest else "asc"
+        if visible_only:
+            # Cap is ~100 visible turns; fetch role-filtered window then paginate.
+            res = self._client.search(
+                index=self.index,
+                body={
+                    "from": 0,
+                    "size": 500,
+                    "track_total_hits": True,
+                    "query": {
+                        "bool": {
+                            "filter": [
+                                {"term": {"session_id": session_id}},
+                                {"terms": {"role": ["user", "assistant"]}},
+                            ]
+                        }
+                    },
+                    "sort": [{"turn_index": {"order": order}}],
+                },
+            )
+            all_msgs = [
+                self._from_source(hit["_source"], session_id=session_id)
+                for hit in res.get("hits", {}).get("hits", [])
+            ]
+            visible = [m for m in all_msgs if self._is_visible(m)]
+            if latest:
+                # Newest page, then chronological.
+                page = visible[:size]
+                page.reverse()
+                return page, len(visible)
+            return visible[frm : frm + size], len(visible)
+
+        if latest:
+            res = self._client.search(
+                index=self.index,
+                body={
+                    "from": 0,
+                    "size": size,
+                    "track_total_hits": True,
+                    "query": {"term": {"session_id": session_id}},
+                    "sort": [{"turn_index": {"order": "desc"}}],
+                },
+            )
+            hits = res.get("hits", {})
+            total_raw = hits.get("total", 0)
+            if isinstance(total_raw, dict):
+                total = int(total_raw.get("value") or 0)
+            else:
+                total = int(total_raw or 0)
+            msgs = [
+                self._from_source(hit["_source"], session_id=session_id)
+                for hit in hits.get("hits", [])
+            ]
+            msgs.reverse()
+            return msgs, total
+
         res = self._client.search(
             index=self.index,
             body={
-                "size": 500,
+                "from": frm,
+                "size": size,
+                "track_total_hits": True,
                 "query": {"term": {"session_id": session_id}},
                 "sort": [{"turn_index": {"order": "asc"}}],
             },
         )
-        return [
+        hits = res.get("hits", {})
+        total_raw = hits.get("total", 0)
+        if isinstance(total_raw, dict):
+            total = int(total_raw.get("value") or 0)
+        else:
+            total = int(total_raw or 0)
+        msgs = [
             self._from_source(hit["_source"], session_id=session_id)
-            for hit in res.get("hits", {}).get("hits", [])
+            for hit in hits.get("hits", [])
         ]
+        return msgs, total
 
     def get_by_id(self, session_id: str, turn_id: str) -> HistoryMessage | None:
         self.ensure_ready()
@@ -233,7 +346,12 @@ class OpenSearchHistoryRepository(HistoryRepository):
         return self._from_source(src, session_id=sid)
 
     def search_session(
-        self, session_id: str, query: str, *, top_k: int = 5
+        self,
+        session_id: str,
+        query: str,
+        *,
+        top_k: int = 5,
+        visible_only: bool = False,
     ) -> list[tuple[HistoryMessage, float]]:
         self.ensure_ready()
         sid = (session_id or "").strip()
@@ -246,6 +364,8 @@ class OpenSearchHistoryRepository(HistoryRepository):
             ref = q.split("=", 1)[1].strip()
         by_id = self.get_by_id(sid, ref)
         if by_id is not None:
+            if visible_only and not self._is_visible(by_id):
+                return []
             return [(by_id, 1.0)]
 
         k = max(1, min(int(top_k), 20))
@@ -277,4 +397,6 @@ class OpenSearchHistoryRepository(HistoryRepository):
                     float(hit.get("_score") or 0.0),
                 )
             )
+        if visible_only:
+            out = [(m, sc) for m, sc in out if self._is_visible(m)]
         return out

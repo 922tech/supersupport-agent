@@ -40,8 +40,8 @@ from harness.session import (  # noqa: E402
     get_harness_session,
     normalize_mcp_servers,
 )
-from harness.tool_api import list_openai_tools  # noqa: E402
-from harness.turn import _headers_from_encrypted  # noqa: E402
+from harness.tools import list_openai_tools  # noqa: E402
+from harness.cipher import mcp_headers_from_sealed  # noqa: E402
 from harness.turn_scope import make_turn_scope, normalize_mcp_tools  # noqa: E402
 
 logger = logging.getLogger("supersupport.livekit")
@@ -364,7 +364,7 @@ def _handshake_userdata(ctx: JobContext) -> dict[str, Any]:
     alias = str(raw.get("mcp_key_alias") or raw.get("mcpKeyAlias") or "").strip() or None
     creds = str(raw.get("mcp_credentials") or raw.get("mcpCredentials") or "").strip() or None
     try:
-        mcp_headers = _headers_from_encrypted(alias, creds)
+        mcp_headers = mcp_headers_from_sealed(alias, creds)
     except Exception:  # noqa: BLE001
         logger.exception("mcp credential decrypt failed for livekit session=%s", sid)
         raise

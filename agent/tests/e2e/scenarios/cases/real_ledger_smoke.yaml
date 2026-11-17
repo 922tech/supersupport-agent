@@ -1,0 +1,47 @@
+meta:
+  id: real-ledger-smoke
+  title: Real LLM ledger smoke
+  tags: [gate2, real, risk-read]
+  risk: read
+  description: >
+    First @real soak on controlled World setup — seed a ledger fact, ask the
+    live model once, soft-assert non-empty reply + ledger roundtrip.
+
+setup:
+  user_id: qa-user-scen-real-ledger
+  system_prompt: >
+    You are a concise support agent. When the user asks about their ticket,
+    look up ledger key "ticket" with ledger_get and answer with the value.
+  middle_n: 4
+  max_messages: 100
+  memory_enabled: true
+  approval_mode: confirm
+  mcp_tools: all
+  mcp_auth: false
+  seed:
+    ledger:
+      - key: ticket
+        value: T-REAL-42
+        description: open ticket id
+
+script:
+  - kind: turn
+    text: What is my ticket number? Use the ledger.
+
+expect:
+  state:
+    checkpoint_status: [complete]
+    ledger:
+      ticket: T-REAL-42
+    clean_session_files: true
+  trajectory:
+    required_tools: [ledger_get]
+    forbidden_tools: []
+
+run:
+  llm: real
+  # Put the OpenRouter model id here (must match harness OPENROUTER_MODEL).
+  # Override at runtime with: behave -D llm=real -D model=openai/gpt-4o-mini
+  model: openai/gpt-4o-mini
+  repeats: 1
+  timeout_s: 180

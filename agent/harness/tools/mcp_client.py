@@ -185,27 +185,67 @@ class McpClient:
         return _run_async(self._list_tools_async(url))
 
     def classify_tool(self, server: str, tool_name: str) -> ToolCategory:
-        """Category for gating. Unknown → UNKNOWN (fail closed under confirm)."""
+        """Category for gating. Missing descriptor → UNKNOWN (unsafe / fail closed)."""
+        desc = self._tool_descriptor(server, tool_name)
+        if not desc:
+            return ToolCategory.UNKNOWN
+        return category_from_tool_descriptor(desc)
+
+    def _tool_descriptor(self, server: str, tool_name: str) -> dict[str, Any] | None:
+        """Lookup tool descriptor from MCP list_tools cache.
+
+        Returns None when the tool (or its annotations/desc) is missing or the
+        MCP catalog cannot be fetched — callers must treat that as unsafe
+        (UNKNOWN), not as an error.
+        """
         url = self.resolve(server)
         tool = (tool_name or "").strip()
+        if not tool:
+            return None
         catalog = self._tool_catalog.get(url)
         if catalog is None:
             try:
                 self.list_tools(url)
             except Exception:  # noqa: BLE001
-                logger.exception("MCP list_tools failed for classify server=%s", server)
-                return ToolCategory.UNKNOWN
+                logger.exception(
+                    "MCP list_tools failed for tool descriptor server=%s", server
+                )
+                return None
             catalog = self._tool_catalog.get(url) or {}
         desc = catalog.get(tool)
+        if desc:
+            return desc
+        try:
+            self.list_tools(url)
+        except Exception:  # noqa: BLE001
+            return None
+        return (self._tool_catalog.get(url) or {}).get(tool)
+
+    def validate_tool_arguments(
+        self,
+        server: str,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> None:
+        """Validate args against the tool inputSchema. Raise ValueError on failure."""
+        from jsonschema import ValidationError, validate
+
+        tool = (tool_name or "").strip()
+        if not tool:
+            raise ValueError("tool_name is required")
+        desc = self._tool_descriptor(server, tool)
         if not desc:
-            try:
-                self.list_tools(url)
-            except Exception:  # noqa: BLE001
-                return ToolCategory.UNKNOWN
-            desc = (self._tool_catalog.get(url) or {}).get(tool)
-        if not desc:
-            return ToolCategory.UNKNOWN
-        return category_from_tool_descriptor(desc)
+            # Missing MCP desc/annotations → unsafe at classify time; skip schema check.
+            return
+        schema = desc.get("inputSchema")
+        if schema is None:
+            schema = desc.get("input_schema")
+        if not schema:
+            return
+        try:
+            validate(instance=dict(arguments or {}), schema=schema)
+        except ValidationError as exc:
+            raise ValueError(f"Invalid tool arguments: {exc.message}") from exc
 
     def call_tool(
         self,

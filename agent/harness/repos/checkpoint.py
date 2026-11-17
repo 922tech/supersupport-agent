@@ -17,13 +17,25 @@ class CheckpointRepository(ABC):
     def ensure_ready(self) -> None: ...
 
     @abstractmethod
-    def append(self, session_id: str, snapshot: dict[str, Any]) -> str:
-        """Append a new checkpoint document. Returns doc id."""
+    def append(
+        self, session_id: str, snapshot: dict[str, Any], *, refresh: bool = False
+    ) -> str:
+        """Append a new checkpoint document. Returns doc id.
+
+        ``refresh=True`` makes the write immediately searchable (HITL pause/resume).
+        """
         ...
 
     @abstractmethod
     def get_latest(self, session_id: str) -> dict[str, Any] | None:
         """Latest checkpoint for session (sort turn_index/updated_at desc)."""
+        ...
+
+    @abstractmethod
+    def get_latest_for_confirmation(
+        self, session_id: str, confirmation_id: str
+    ) -> dict[str, Any] | None:
+        """Latest checkpoint for session+confirmation_id (any status)."""
         ...
 
 
@@ -56,6 +68,19 @@ class OpenSearchCheckpointRepository(CheckpointRepository):
             logger.info("Created OpenSearch index %s", self.index)
         else:
             logger.info("OpenSearch index %s already exists", self.index)
+            try:
+                self._client.indices.put_mapping(
+                    index=self.index,
+                    body={
+                        "properties": {
+                            "compressed_through": {"type": "integer"},
+                        }
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "checkpoint put_mapping compressed_through failed: %s", exc
+                )
         self._ready = True
 
     def _index_body(self) -> dict[str, Any]:
@@ -73,6 +98,7 @@ class OpenSearchCheckpointRepository(CheckpointRepository):
                     "turn_index": {"type": "integer"},
                     "updated_at": {"type": "date"},
                     "was_compressed": {"type": "boolean"},
+                    "compressed_through": {"type": "integer"},
                     "reply": {"type": "text"},
                     "system": {"type": "text"},
                     "user_md": {"type": "text"},
@@ -95,7 +121,9 @@ class OpenSearchCheckpointRepository(CheckpointRepository):
             },
         }
 
-    def append(self, session_id: str, snapshot: dict[str, Any]) -> str:
+    def append(
+        self, session_id: str, snapshot: dict[str, Any], *, refresh: bool = False
+    ) -> str:
         self.ensure_ready()
         sid = (session_id or "").strip()
         if not sid:
@@ -104,7 +132,7 @@ class OpenSearchCheckpointRepository(CheckpointRepository):
         doc = checkpoint_doc({**snapshot, "session_id": sid})
         checkpoint_id = str(doc["checkpoint_id"])
         self._client.index(
-            index=self.index, id=checkpoint_id, body=doc, refresh=False
+            index=self.index, id=checkpoint_id, body=doc, refresh=bool(refresh)
         )
         return checkpoint_id
 
@@ -128,3 +156,136 @@ class OpenSearchCheckpointRepository(CheckpointRepository):
         if not hits:
             return None
         return dict(hits[0].get("_source") or {})
+
+    def get_latest_for_confirmation(
+        self, session_id: str, confirmation_id: str
+    ) -> dict[str, Any] | None:
+        self.ensure_ready()
+        sid = (session_id or "").strip()
+        cid = (confirmation_id or "").strip()
+        if not sid or not cid:
+            return None
+        res = self._client.search(
+            index=self.index,
+            body={
+                "size": 1,
+                "query": {
+                    "bool": {
+                        "filter": [
+                            {"term": {"session_id": sid}},
+                            {"term": {"confirmation_id": cid}},
+                        ]
+                    }
+                },
+                "sort": [
+                    {"turn_index": {"order": "desc"}},
+                    {"updated_at": {"order": "desc"}},
+                ],
+            },
+        )
+        hits = res.get("hits", {}).get("hits", [])
+        if not hits:
+            return None
+        return dict(hits[0].get("_source") or {})
+
+
+class ResumeClaimRepository(ABC):
+    """Create-only resume claims (doc id = confirmation_id)."""
+
+    @abstractmethod
+    def ensure_ready(self) -> None: ...
+
+    @abstractmethod
+    def try_claim(self, claim: Any) -> bool:
+        """Insert claim. True if created; False if already claimed (conflict)."""
+        ...
+
+    @abstractmethod
+    def get(self, confirmation_id: str) -> Any | None:
+        """Return ResumeClaim or None."""
+        ...
+
+
+class OpenSearchResumeClaimRepository(ResumeClaimRepository):
+    """Binary resume claims in OpenSearch (op_type=create)."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        client: OpenSearch | None = None,
+    ) -> None:
+        self._settings = settings or get_settings()
+        if client is not None:
+            self._client = client
+        else:
+            from harness.clients import get_opensearch_client
+
+            self._client = get_opensearch_client()
+        self._ready = False
+
+    @property
+    def index(self) -> str:
+        return self._settings.opensearch_resume_claim_index
+
+    def ensure_ready(self) -> None:
+        if self._ready:
+            return
+        if not self._client.indices.exists(index=self.index):
+            self._client.indices.create(index=self.index, body=self._index_body())
+            logger.info("Created OpenSearch index %s", self.index)
+        else:
+            logger.info("OpenSearch index %s already exists", self.index)
+        self._ready = True
+
+    def _index_body(self) -> dict[str, Any]:
+        return {
+            "settings": {
+                "index": {
+                    "number_of_shards": 1,
+                    "number_of_replicas": 0,
+                }
+            },
+            "mappings": {
+                "properties": {
+                    "confirmation_id": {"type": "keyword"},
+                    "session_id": {"type": "keyword"},
+                    "created_at": {"type": "date"},
+                }
+            },
+        }
+
+    def try_claim(self, claim: Any) -> bool:
+        from harness.hitl import ResumeClaim
+        from opensearchpy.exceptions import ConflictError
+
+        self.ensure_ready()
+        if not isinstance(claim, ResumeClaim):
+            claim = ResumeClaim.from_dict(claim)  # type: ignore[arg-type]
+        if claim is None or not claim.confirmation_id:
+            raise ValueError("confirmation_id required for resume claim")
+        body = claim.to_dict()
+        try:
+            self._client.index(
+                index=self.index,
+                id=claim.confirmation_id,
+                body=body,
+                op_type="create",
+                refresh=True,
+            )
+            return True
+        except ConflictError:
+            return False
+
+    def get(self, confirmation_id: str) -> Any | None:
+        from harness.hitl import ResumeClaim
+        from opensearchpy.exceptions import NotFoundError
+
+        self.ensure_ready()
+        cid = (confirmation_id or "").strip()
+        if not cid:
+            return None
+        try:
+            res = self._client.get(index=self.index, id=cid)
+        except NotFoundError:
+            return None
+        return ResumeClaim.from_dict(res.get("_source") or {})

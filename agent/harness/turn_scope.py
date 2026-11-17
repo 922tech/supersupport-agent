@@ -119,6 +119,8 @@ class TurnScope:
     mcp_headers: dict[str, str] = field(default_factory=dict)
     # Session MCP name→URL map for this turn (from session config).
     mcp_servers: dict[str, str] = field(default_factory=dict)
+    # From session config: LTM + memory_edit + USER/AGENT.md injection.
+    memory_enabled: bool = True
 
     def normalized(self) -> TurnScope:
         return TurnScope(
@@ -137,6 +139,7 @@ class TurnScope:
                 for k, v in dict(self.mcp_servers or {}).items()
                 if str(k).strip() and str(v).strip()
             },
+            memory_enabled=bool(self.memory_enabled),
         )
 
     def allows_all_mcp_tools(self) -> bool:
@@ -184,10 +187,7 @@ def active_user_id() -> str:
     scope = current_turn_scope.get()
     if scope is not None and scope.user_id:
         return scope.user_id
-    uid = (current_user_id.get() or "").strip()
-    if uid:
-        return uid
-    return (get_settings().ltm_user_id or "").strip()
+    return (current_user_id.get() or "").strip()
 
 
 def active_approval_mode() -> ApprovalMode:
@@ -234,12 +234,13 @@ def make_turn_scope(
     mcp_tools: Mapping[str, Any] | str | None = None,
     mcp_headers: Mapping[str, str] | None = None,
     mcp_servers: Mapping[str, str] | None = None,
+    memory_enabled: bool = True,
 ) -> TurnScope:
     settings = get_settings()
     mode = (
         approval_mode if approval_mode is not None else settings.approval_mode
     )
-    uid = (user_id or "").strip() or (settings.ltm_user_id or "").strip()
+    uid = (user_id or "").strip()
     return TurnScope(
         session_id=(session_id or "").strip(),
         user_id=uid,
@@ -248,6 +249,7 @@ def make_turn_scope(
         mcp_tools=normalize_mcp_tools(mcp_tools),
         mcp_headers=dict(mcp_headers or {}),
         mcp_servers=dict(mcp_servers or {}),
+        memory_enabled=bool(memory_enabled),
     ).normalized()
 
 

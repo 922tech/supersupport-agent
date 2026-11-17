@@ -11,6 +11,7 @@ from harness.turn import TurnService
 from tests.fakes import (
     InMemoryCheckpointRepository,
     InMemoryHistoryRepository,
+    InMemoryResumeClaimRepository,
     InMemorySessionConfigRepository,
     InMemorySessionMemory,
     NullLtmRepository,
@@ -65,6 +66,7 @@ def harness_session(session_dir, mcp_keypair) -> HarnessSession:
         memory=memory,
         ltm=ltm,
         checkpoint=checkpoint,
+        resume_claims=InMemoryResumeClaimRepository(),
         session_configs=InMemorySessionConfigRepository(),
         history_worker=HistoryPersistWorker(history),
         ltm_worker=LtmUpdateWorker(ltm),

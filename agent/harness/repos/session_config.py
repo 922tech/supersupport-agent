@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from opensearchpy import OpenSearch
 
-from harness.config import Settings, get_settings
+from harness.config import MAX_VISIBLE_MESSAGES, Settings, get_settings
 
 if TYPE_CHECKING:
     from harness.session import SessionConfig
@@ -32,6 +32,11 @@ class SessionConfigRepository(ABC):
         session_id: str,
         system_prompt: str,
         mcp_servers: dict[str, str] | None = None,
+        max_messages: int = MAX_VISIBLE_MESSAGES,
+        memory_enabled: bool = True,
+        compress_prompt: str = "",
+        compress: Any = None,
+        middle_n: int = 0,
         overwrite: bool = False,
     ) -> SessionConfig: ...
 
@@ -65,6 +70,25 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
             logger.info("Created OpenSearch index %s", self.index)
         else:
             logger.info("OpenSearch index %s already exists", self.index)
+            try:
+                self._client.indices.put_mapping(
+                    index=self.index,
+                    body={
+                        "properties": {
+                            "max_messages": {"type": "integer"},
+                            "memory_enabled": {"type": "boolean"},
+                            "compress_prompt": {"type": "text"},
+                            "compress": {"type": "object", "enabled": True},
+                            "middle_n": {"type": "integer"},
+                            "compress": {"type": "object", "enabled": True},
+                            "middle_n": {"type": "integer"},
+                        }
+                    },
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "session config put_mapping skipped for %s: %s", self.index, exc
+                )
         self._ready = True
 
     def _index_body(self) -> dict[str, Any]:
@@ -76,6 +100,9 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
                     "session_id": {"type": "keyword"},
                     "system_prompt": {"type": "text"},
                     "mcp_servers": {"type": "object", "enabled": True},
+                    "max_messages": {"type": "integer"},
+                    "memory_enabled": {"type": "boolean"},
+                    "compress_prompt": {"type": "text"},
                     "revision": {"type": "integer"},
                     "updated_at": {"type": "date"},
                 }
@@ -121,10 +148,20 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
         session_id: str,
         system_prompt: str,
         mcp_servers: dict[str, str] | None = None,
+        max_messages: int = MAX_VISIBLE_MESSAGES,
+        memory_enabled: bool = True,
+        compress_prompt: str = "",
+        compress: Any = None,
+        middle_n: int = 0,
         overwrite: bool = False,
     ) -> SessionConfig:
+        from harness.compress_templates import (
+            CompressTemplates,
+            validate_compress_templates,
+        )
         from harness.session import (
             SessionConfig,
+            SessionExistsError,
             normalize_mcp_servers,
             normalize_session_id,
         )
@@ -133,14 +170,38 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
         prompt = (system_prompt or "").strip()
         if not prompt:
             raise ValueError("system_prompt is required")
+        try:
+            max_msg = int(max_messages)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("max_messages must be an integer") from exc
+        if max_msg < 1:
+            raise ValueError("max_messages must be >= 1")
+        try:
+            mid = int(middle_n or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("middle_n must be an integer") from exc
+        if mid < 0:
+            raise ValueError("middle_n must be >= 0")
+        if isinstance(compress, CompressTemplates):
+            templates = compress
+        else:
+            templates = CompressTemplates.from_dict(
+                compress if isinstance(compress, dict) else {}
+            )
+        validate_compress_templates(templates)
         existing = self._latest_source(sid)
         if existing is not None and not overwrite:
-            raise FileExistsError(f"session already exists: {sid}")
+            raise SessionExistsError(f"session already exists: {sid}")
         revision = int(existing.get("revision") or 0) + 1 if existing else 1
         cfg = SessionConfig(
             session_id=sid,
             system_prompt=prompt,
             mcp_servers=normalize_mcp_servers(mcp_servers),
+            max_messages=max_msg,
+            memory_enabled=bool(memory_enabled),
+            compress_prompt=(compress_prompt or "").strip(),
+            compress=templates,
+            middle_n=mid,
         )
         config_id = str(uuid.uuid4())
         doc = {
@@ -152,7 +213,10 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
         self.ensure_ready()
         # wait_for so create → get in the same request sees the doc
         self._client.index(
-            index=self.index, id=config_id, body=doc, refresh="wait_for"
+            index=self.index,
+            id=config_id,
+            body=doc,
+            params={"refresh": "wait_for"},
         )
         logger.info(
             "session config append session=%s revision=%s id=%s",

@@ -26,6 +26,7 @@ class HistoryRow:
 class HistoryJob:
     session_id: str
     rows: list[HistoryRow] = field(default_factory=list)
+    user_id: str = ""
 
 
 class HistoryPersistWorker:
@@ -79,6 +80,7 @@ class HistoryPersistWorker:
                         tool_call_id=row.tool_call_id,
                         tool_calls_json=row.tool_calls_json,
                         turn_index=base + i,
+                        user_id=job.user_id,
                     )
                 logger.info(
                     "History job done session=%s rows=%d",
