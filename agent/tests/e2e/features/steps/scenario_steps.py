@@ -241,6 +241,8 @@ def step_controlled_session(context):
             setup.mcp_auth = val.lower() in ("1", "true", "yes")
         elif key == "memory_enabled":
             setup.memory_enabled = val.lower() in ("1", "true", "yes")
+        elif key == "ltm_enabled":
+            setup.ltm_enabled = val.lower() in ("1", "true", "yes")
     _world(context).apply(context, setup)
 
 

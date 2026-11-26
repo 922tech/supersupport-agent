@@ -34,11 +34,17 @@ class SessionConfigRepository(ABC):
         mcp_servers: dict[str, str] | None = None,
         max_messages: int = MAX_VISIBLE_MESSAGES,
         memory_enabled: bool = True,
+        ltm_enabled: bool = True,
         compress_prompt: str = "",
         compress: Any = None,
         middle_n: int = 0,
         overwrite: bool = False,
     ) -> SessionConfig: ...
+
+    @abstractmethod
+    def delete(self, session_id: str) -> int:
+        """Delete all config revisions for session_id. Returns deleted count."""
+        ...
 
 
 class OpenSearchSessionConfigRepository(SessionConfigRepository):
@@ -77,6 +83,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
                         "properties": {
                             "max_messages": {"type": "integer"},
                             "memory_enabled": {"type": "boolean"},
+                            "ltm_enabled": {"type": "boolean"},
                             "compress_prompt": {"type": "text"},
                             "compress": {"type": "object", "enabled": True},
                             "middle_n": {"type": "integer"},
@@ -102,6 +109,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
                     "mcp_servers": {"type": "object", "enabled": True},
                     "max_messages": {"type": "integer"},
                     "memory_enabled": {"type": "boolean"},
+                    "ltm_enabled": {"type": "boolean"},
                     "compress_prompt": {"type": "text"},
                     "revision": {"type": "integer"},
                     "updated_at": {"type": "date"},
@@ -150,6 +158,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
         mcp_servers: dict[str, str] | None = None,
         max_messages: int = MAX_VISIBLE_MESSAGES,
         memory_enabled: bool = True,
+        ltm_enabled: bool = True,
         compress_prompt: str = "",
         compress: Any = None,
         middle_n: int = 0,
@@ -199,6 +208,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
             mcp_servers=normalize_mcp_servers(mcp_servers),
             max_messages=max_msg,
             memory_enabled=bool(memory_enabled),
+            ltm_enabled=bool(ltm_enabled),
             compress_prompt=(compress_prompt or "").strip(),
             compress=templates,
             middle_n=mid,
@@ -225,3 +235,21 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
             config_id,
         )
         return cfg
+
+    def delete(self, session_id: str) -> int:
+        """Delete all session config documents for one session."""
+        from harness.session import normalize_session_id
+
+        self.ensure_ready()
+        sid = normalize_session_id(session_id)
+        if not sid:
+            return 0
+        res = self._client.delete_by_query(
+            index=self.index,
+            body={"query": {"term": {"session_id": sid}}},
+            params={"refresh": "true", "conflicts": "proceed"},
+        )
+        try:
+            return int((res or {}).get("deleted") or 0)
+        except (TypeError, ValueError):
+            return 0

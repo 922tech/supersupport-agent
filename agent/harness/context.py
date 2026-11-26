@@ -107,17 +107,21 @@ class ContextManager:
         cfg = self._session_loader(session_id) if self._session_loader else None
         # Prefer live turn scope (set by TurnService) over persisted config.
         memory_on = True
+        ltm_on = True
         try:
             from harness.turn_scope import get_turn_scope
 
             scope = get_turn_scope()
             if scope is not None:
                 memory_on = bool(scope.memory_enabled)
+                ltm_on = bool(scope.ltm_enabled)
             elif cfg is not None:
                 memory_on = bool(cfg.memory_enabled)
+                ltm_on = bool(cfg.ltm_enabled)
         except Exception:  # noqa: BLE001
             if cfg is not None:
                 memory_on = bool(getattr(cfg, "memory_enabled", True))
+                ltm_on = bool(getattr(cfg, "ltm_enabled", True))
 
         def _user_md():
             if not memory_on:
@@ -130,7 +134,7 @@ class ContextManager:
             return self._memory.read(session_id, "agent", user_id=user_id)
 
         def _ltm():
-            if not memory_on or self._ltm is None:
+            if not ltm_on or self._ltm is None:
                 return ""
             return self._ltm.fetch(session_id, user_text, user_id=user_id)
 

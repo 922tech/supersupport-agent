@@ -18,6 +18,7 @@ setup:
   middle_n: 4
   max_messages: 100
   memory_enabled: false
+  ltm_enabled: false
   approval_mode: confirm
   mcp_tools: "qa-mcp:write_record"
   mcp_auth: false

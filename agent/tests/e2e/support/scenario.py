@@ -110,6 +110,7 @@ class Setup:
     middle_n: int = 4
     max_messages: int = 100
     memory_enabled: bool = True
+    ltm_enabled: bool = True
     mcp_servers: dict[str, str] = field(default_factory=dict)
     mcp_tools: str | dict[str, list[str]] = "all"
     approval_mode: str = "confirm"
@@ -433,6 +434,7 @@ class World:
             "mcp_servers": servers,
             "max_messages": setup.max_messages,
             "memory_enabled": setup.memory_enabled,
+            "ltm_enabled": setup.ltm_enabled,
             "compress_prompt": "",
             "compress": {},
             "middle_n": setup.middle_n,
@@ -579,6 +581,7 @@ def _parse_setup(raw: Any) -> Setup:
         middle_n=int(data.get("middle_n") or 4),
         max_messages=int(data.get("max_messages") or 100),
         memory_enabled=bool(data.get("memory_enabled", True)),
+        ltm_enabled=bool(data.get("ltm_enabled", True)),
         mcp_servers={
             str(k): str(v) for k, v in _as_dict(data.get("mcp_servers")).items()
         },

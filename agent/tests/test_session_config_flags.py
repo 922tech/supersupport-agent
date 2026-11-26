@@ -1,4 +1,4 @@
-"""Session config: max_messages + memory_enabled."""
+"""Session config: max_messages + memory_enabled + ltm_enabled."""
 
 from __future__ import annotations
 
@@ -33,10 +33,24 @@ def test_session_config_roundtrip_new_fields():
         system_prompt="hi",
         max_messages=40,
         memory_enabled=False,
+        ltm_enabled=False,
     )
     got = SessionConfig.from_dict(cfg.to_dict())
     assert got.max_messages == 40
     assert got.memory_enabled is False
+    assert got.ltm_enabled is False
+
+
+def test_session_config_flags_independent_defaults():
+    cfg = SessionConfig(
+        session_id="s2",
+        system_prompt="hi",
+        memory_enabled=True,
+        ltm_enabled=False,
+    )
+    got = SessionConfig.from_dict(cfg.to_dict())
+    assert got.memory_enabled is True
+    assert got.ltm_enabled is False
 
 
 def test_api_create_and_get_session_flags(monkeypatch):
@@ -54,6 +68,7 @@ def test_api_create_and_get_session_flags(monkeypatch):
             "session_id": "flag-sess",
             "max_messages": 25,
             "memory_enabled": False,
+            "ltm_enabled": False,
             "mcp_servers": {},
         },
     )
@@ -62,11 +77,13 @@ def test_api_create_and_get_session_flags(monkeypatch):
     assert body["session_id"] == "flag-sess"
     assert body["max_messages"] == 25
     assert body["memory_enabled"] is False
+    assert body["ltm_enabled"] is False
 
     got = client.get("/v1/sessions/flag-sess")
     assert got.status_code == 200
     assert got.json()["max_messages"] == 25
     assert got.json()["memory_enabled"] is False
+    assert got.json()["ltm_enabled"] is False
 
 
 def test_api_rejects_max_messages_over_limit(monkeypatch):
@@ -110,7 +127,8 @@ def test_get_agent_tools_omits_memory_when_disabled():
     assert "list_mcp_tools" in names
     assert "memory_edit" in {t.name for t in get_agent_tools(memory_enabled=True)}
 
-def test_commit_turn_skips_ltm_when_memory_disabled():
+
+def test_commit_turn_skips_ltm_when_ltm_disabled():
     class TrackingWorker:
         def __init__(self) -> None:
             self.jobs = []
@@ -124,26 +142,31 @@ def test_commit_turn_skips_ltm_when_memory_disabled():
     hs = _session()
     worker = TrackingWorker()
     hs.ltm_worker = worker  # type: ignore[assignment]
+
+    # memory on, LTM off → no enqueue
     hs.create_session(
-        session_id="nomem",
+        session_id="noltm",
         system_prompt="hi",
-        memory_enabled=False,
+        memory_enabled=True,
+        ltm_enabled=False,
     )
     hs.commit_turn(
-        "nomem",
+        "noltm",
         user_id="u",
         user_text="hi",
         assistant_text="hello",
     )
     assert worker.jobs == []
 
+    # memory off, LTM on → still enqueue
     hs.session_configs.create(
-        session_id="yesmem2",
+        session_id="yesltm",
         system_prompt="hi",
-        memory_enabled=True,
+        memory_enabled=False,
+        ltm_enabled=True,
     )
     hs.commit_turn(
-        "yesmem2",
+        "yesltm",
         user_id="u",
         user_text="hi",
         assistant_text="hello",

@@ -38,6 +38,11 @@ class CheckpointRepository(ABC):
         """Latest checkpoint for session+confirmation_id (any status)."""
         ...
 
+    @abstractmethod
+    def delete_session(self, session_id: str) -> int:
+        """Delete all checkpoints for session_id. Returns deleted count."""
+        ...
+
 
 class OpenSearchCheckpointRepository(CheckpointRepository):
     """Append-only session checkpoints in OpenSearch (multiversion; read latest)."""
@@ -187,6 +192,22 @@ class OpenSearchCheckpointRepository(CheckpointRepository):
         if not hits:
             return None
         return dict(hits[0].get("_source") or {})
+
+    def delete_session(self, session_id: str) -> int:
+        """Delete all checkpoint documents for one session."""
+        self.ensure_ready()
+        sid = (session_id or "").strip()
+        if not sid:
+            return 0
+        res = self._client.delete_by_query(
+            index=self.index,
+            body={"query": {"term": {"session_id": sid}}},
+            params={"refresh": "true", "conflicts": "proceed"},
+        )
+        try:
+            return int((res or {}).get("deleted") or 0)
+        except (TypeError, ValueError):
+            return 0
 
 
 class ResumeClaimRepository(ABC):

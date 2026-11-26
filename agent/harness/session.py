@@ -81,8 +81,10 @@ class SessionConfig:
     mcp_servers: dict[str, str] = field(default_factory=dict)
     # Max visible user+assistant messages before turns are rejected.
     max_messages: int = MAX_VISIBLE_MESSAGES
-    # When False: no USER/AGENT.md in context, no LTM fetch/enqueue, no memory_edit tool.
+    # When False: no USER/AGENT.md in context, no memory_edit/memory_read tools.
     memory_enabled: bool = True
+    # When False: no LTM fetch into context and no post-turn LTM enqueue.
+    ltm_enabled: bool = True
     # Optional policy splice under the harness compression safety/preamble.
     compress_prompt: str = ""
     # Optional summarizer / F4 templates (empty field → prompts.py default).
@@ -97,6 +99,7 @@ class SessionConfig:
             "mcp_servers": dict(self.mcp_servers),
             "max_messages": int(self.max_messages),
             "memory_enabled": bool(self.memory_enabled),
+            "ltm_enabled": bool(self.ltm_enabled),
             "compress_prompt": self.compress_prompt or "",
             "compress": self.compress.to_dict()
             if isinstance(self.compress, CompressTemplates)
@@ -119,6 +122,11 @@ class SessionConfig:
             memory_enabled = mem_raw.strip().lower() not in ("0", "false", "no", "off")
         else:
             memory_enabled = bool(mem_raw)
+        ltm_raw = data.get("ltm_enabled", True)
+        if isinstance(ltm_raw, str):
+            ltm_enabled = ltm_raw.strip().lower() not in ("0", "false", "no", "off")
+        else:
+            ltm_enabled = bool(ltm_raw)
         try:
             middle_n = int(data.get("middle_n") or 0)
         except (TypeError, ValueError):
@@ -132,6 +140,7 @@ class SessionConfig:
             ),
             max_messages=max_messages,
             memory_enabled=memory_enabled,
+            ltm_enabled=ltm_enabled,
             compress_prompt=str(data.get("compress_prompt") or ""),
             compress=CompressTemplates.from_dict(
                 data.get("compress") if isinstance(data.get("compress"), Mapping) else {}
@@ -321,7 +330,7 @@ class HarnessSession:
 
         if not interrupted and user_text and reply_text:
             cfg = self.get_session_config(sid)
-            if cfg is None or cfg.memory_enabled:
+            if cfg is None or cfg.ltm_enabled:
                 self.enqueue_ltm(
                     sid,
                     user_id,
@@ -728,6 +737,7 @@ class HarnessSession:
         mcp_servers: dict[str, str] | None = None,
         max_messages: int = MAX_VISIBLE_MESSAGES,
         memory_enabled: bool = True,
+        ltm_enabled: bool = True,
         compress_prompt: str = "",
         compress: CompressTemplates | Mapping[str, Any] | None = None,
         middle_n: int = 0,
@@ -740,6 +750,7 @@ class HarnessSession:
             mcp_servers=mcp_servers,
             max_messages=max_messages,
             memory_enabled=memory_enabled,
+            ltm_enabled=ltm_enabled,
             compress_prompt=compress_prompt,
             compress=compress,
             middle_n=middle_n,

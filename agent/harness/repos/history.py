@@ -78,6 +78,11 @@ class HistoryRepository(ABC):
         """Full-text search within one session. Returns (message, score) hits."""
         ...
 
+    @abstractmethod
+    def delete_session(self, session_id: str) -> int:
+        """Delete all history docs for session_id. Returns deleted count."""
+        ...
+
 
 class OpenSearchHistoryRepository(HistoryRepository):
     """Conversation history in OpenSearch; creates index on first use."""
@@ -400,3 +405,19 @@ class OpenSearchHistoryRepository(HistoryRepository):
         if visible_only:
             out = [(m, sc) for m, sc in out if self._is_visible(m)]
         return out
+
+    def delete_session(self, session_id: str) -> int:
+        """Delete all history documents for one session."""
+        self.ensure_ready()
+        sid = (session_id or "").strip()
+        if not sid:
+            return 0
+        res = self._client.delete_by_query(
+            index=self.index,
+            body={"query": {"term": {"session_id": sid}}},
+            params={"refresh": "true", "conflicts": "proceed"},
+        )
+        try:
+            return int((res or {}).get("deleted") or 0)
+        except (TypeError, ValueError):
+            return 0

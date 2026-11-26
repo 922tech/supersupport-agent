@@ -19,6 +19,11 @@ from harness.config import get_settings
 from harness.judge import AnswerJudge, JudgeVerdict
 from harness.prompts import SYSTEM_PROMPT_NO_TOOLS
 from harness.live_tts import LiveTtsBridge
+from harness.usage import (
+    estimate_message_tokens,
+    parse_usage_from_message,
+    record_and_emit_usage,
+)
 from harness.runtime import (
     tts_enabled,
     emit_status,
@@ -229,6 +234,13 @@ class SupportAgentGraph:
                 *list(state["messages"]),
             ]
 
+        # Live context fill before this LLM round (tiktoken vs budget_total).
+        from harness.config import get_settings
+
+        record_and_emit_usage(
+            context_used=estimate_message_tokens(lc_messages),
+            context_budget=int(get_settings().budget_total),
+        )
         result, streamed, tts = self._stream_llm(lc_messages, config=config)
 
         reply = ""
@@ -287,6 +299,8 @@ class SupportAgentGraph:
         streamed = False
         tts = LiveTtsBridge(enabled=bool(tts_enabled.get()))
         llm, _tools = self._llm_for_turn()
+        last_in = 0
+        last_out = 0
         for chunk in llm.stream(lc_messages, config=config):
             if not isinstance(chunk, AIMessageChunk):
                 # Fallback: treat as a full message (non-streaming providers).
@@ -296,6 +310,9 @@ class SupportAgentGraph:
                         emit_token(text)
                         tts.feed(text)
                         streamed = True
+                    inp, out = parse_usage_from_message(chunk)
+                    if inp or out:
+                        record_and_emit_usage(input_tokens=inp, output_tokens=out)
                     return chunk, streamed, tts
                 continue
             delta = self._message_text(chunk)
@@ -303,6 +320,15 @@ class SupportAgentGraph:
                 emit_token(delta)
                 tts.feed(delta)
                 streamed = True
+            inp, out = parse_usage_from_message(chunk)
+            if inp or out:
+                # Stream chunk usually carries cumulative usage for this call;
+                # record only the delta vs last seen on this stream.
+                d_in = max(0, inp - last_in)
+                d_out = max(0, out - last_out)
+                last_in, last_out = inp, out
+                if d_in or d_out:
+                    record_and_emit_usage(input_tokens=d_in, output_tokens=d_out)
             if accumulated is None:
                 accumulated = chunk
             else:
@@ -310,6 +336,11 @@ class SupportAgentGraph:
 
         if accumulated is None:
             return AIMessage(content=""), False, tts
+        # Final fallback if usage only landed on the accumulated message.
+        if last_in == 0 and last_out == 0:
+            inp, out = parse_usage_from_message(accumulated)
+            if inp or out:
+                record_and_emit_usage(input_tokens=inp, output_tokens=out)
         return (
             AIMessage(
                 content=accumulated.content,
@@ -318,6 +349,7 @@ class SupportAgentGraph:
                 tool_calls=list(accumulated.tool_calls or []),
                 invalid_tool_calls=list(accumulated.invalid_tool_calls or []),
                 id=accumulated.id,
+                usage_metadata=getattr(accumulated, "usage_metadata", None),
             ),
             streamed,
             tts,

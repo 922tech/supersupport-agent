@@ -119,8 +119,10 @@ class TurnScope:
     mcp_headers: dict[str, str] = field(default_factory=dict)
     # Session MCP name→URL map for this turn (from session config).
     mcp_servers: dict[str, str] = field(default_factory=dict)
-    # From session config: LTM + memory_edit + USER/AGENT.md injection.
+    # From session config: memory_edit + USER/AGENT.md injection.
     memory_enabled: bool = True
+    # From session config: LTM fetch + enqueue.
+    ltm_enabled: bool = True
 
     def normalized(self) -> TurnScope:
         return TurnScope(
@@ -140,6 +142,7 @@ class TurnScope:
                 if str(k).strip() and str(v).strip()
             },
             memory_enabled=bool(self.memory_enabled),
+            ltm_enabled=bool(self.ltm_enabled),
         )
 
     def allows_all_mcp_tools(self) -> bool:
@@ -235,6 +238,7 @@ def make_turn_scope(
     mcp_headers: Mapping[str, str] | None = None,
     mcp_servers: Mapping[str, str] | None = None,
     memory_enabled: bool = True,
+    ltm_enabled: bool = True,
 ) -> TurnScope:
     settings = get_settings()
     mode = (
@@ -250,6 +254,7 @@ def make_turn_scope(
         mcp_headers=dict(mcp_headers or {}),
         mcp_servers=dict(mcp_servers or {}),
         memory_enabled=bool(memory_enabled),
+        ltm_enabled=bool(ltm_enabled),
     ).normalized()
 
 

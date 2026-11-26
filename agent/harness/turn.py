@@ -141,6 +141,7 @@ class TurnService:
             mcp_headers=dict(mcp_headers or {}),
             mcp_servers=self._session.get_mcp_servers(sid),
             memory_enabled=True if cfg is None else bool(cfg.memory_enabled),
+            ltm_enabled=True if cfg is None else bool(cfg.ltm_enabled),
         )
         status_token = status_emitter.set(on_status)
         tok_token = token_emitter.set(on_token)
@@ -509,6 +510,7 @@ class TurnService:
             mcp_headers=dict(mcp_headers or {}),
             mcp_servers=self._session.get_mcp_servers(sid),
             memory_enabled=True if cfg is None else bool(cfg.memory_enabled),
+            ltm_enabled=True if cfg is None else bool(cfg.ltm_enabled),
         )
 
         status_token = status_emitter.set(on_status)

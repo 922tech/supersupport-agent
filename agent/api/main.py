@@ -345,6 +345,7 @@ class CreateSessionRequest(BaseModel):
                     "session_id": "sess_123",
                     "max_messages": DEFAULT_MAX_MESSAGES,
                     "memory_enabled": True,
+                    "ltm_enabled": True,
                     "compress_prompt": "",
                     "compress": {
                         "preamble": "",
@@ -379,8 +380,15 @@ class CreateSessionRequest(BaseModel):
     memory_enabled: bool = Field(
         default=True,
         description=(
-            "When false, disables LTM load/enqueue and the memory_edit tool "
-            "for this session (USER.md / AGENT.md not injected)."
+            "When false, disables USER.md / AGENT.md injection and the "
+            "memory_edit / memory_read tools for this session."
+        ),
+    )
+    ltm_enabled: bool = Field(
+        default=True,
+        description=(
+            "When false, disables LTM fetch into context and post-turn "
+            "LTM enqueue for this session. Independent of memory_enabled."
         ),
     )
     compress_prompt: str = Field(
@@ -412,6 +420,7 @@ class CreateSessionResponse(BaseModel):
     mcp_servers: McpServers
     max_messages: int = DEFAULT_MAX_MESSAGES
     memory_enabled: bool = True
+    ltm_enabled: bool = True
     compress_prompt: str = ""
     compress: CompressTemplatesIn = Field(default_factory=CompressTemplatesIn)
     middle_n: int = 0
@@ -742,6 +751,7 @@ def create_session(req: CreateSessionRequest):
             mcp_servers=req.mcp_servers.root,
             max_messages=req.max_messages,
             memory_enabled=req.memory_enabled,
+            ltm_enabled=req.ltm_enabled,
             compress_prompt=req.compress_prompt,
             compress=req.compress.model_dump(),
             middle_n=req.middle_n,
@@ -755,6 +765,7 @@ def create_session(req: CreateSessionRequest):
         mcp_servers=McpServers(cfg.mcp_servers),
         max_messages=cfg.max_messages,
         memory_enabled=cfg.memory_enabled,
+        ltm_enabled=cfg.ltm_enabled,
         compress_prompt=cfg.compress_prompt,
         compress=CompressTemplatesIn(**cfg.compress.to_dict()),
         middle_n=int(cfg.middle_n or 0),
@@ -779,6 +790,7 @@ def get_session(session_id: str):
         mcp_servers=McpServers(cfg.mcp_servers),
         max_messages=cfg.max_messages,
         memory_enabled=cfg.memory_enabled,
+        ltm_enabled=cfg.ltm_enabled,
         compress_prompt=cfg.compress_prompt,
         compress=CompressTemplatesIn(**cfg.compress.to_dict()),
         middle_n=int(cfg.middle_n or 0),
