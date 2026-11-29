@@ -172,3 +172,53 @@ def test_commit_turn_skips_ltm_when_ltm_disabled():
         assistant_text="hello",
     )
     assert len(worker.jobs) == 1
+
+
+def test_mid_turn_checkpoint_session_config_roundtrip(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from api import main as api_main
+    from harness.session import HarnessSession
+    from harness.turn import TurnService
+    from tests.fake_graph import FakeSupportAgentGraph
+    from tests.fakes import (
+        InMemoryCheckpointRepository,
+        InMemoryHistoryRepository,
+        InMemorySessionConfigRepository,
+        InMemorySessionMemory,
+        NullLtmRepository,
+    )
+
+    hs = HarnessSession(
+        history=InMemoryHistoryRepository(),
+        memory=InMemorySessionMemory(),
+        ltm=NullLtmRepository(),
+        checkpoint=InMemoryCheckpointRepository(),
+        session_configs=InMemorySessionConfigRepository(),
+    )
+    ts = TurnService(session=hs, graph=FakeSupportAgentGraph())
+    monkeypatch.setattr(api_main, "get_turn_service", lambda: ts)
+    client = TestClient(api_main.app)
+    r = client.post(
+        "/v1/sessions",
+        json={
+            "system_prompt": "hi",
+            "session_id": "mid-cfg-1",
+            "mcp_servers": {},
+            "mid_turn_checkpoint_every_n": 2,
+            "mid_turn_checkpoint_min_interval_s": 15.5,
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["mid_turn_checkpoint_every_n"] == 2
+    assert body["mid_turn_checkpoint_min_interval_s"] == 15.5
+    got = client.get("/v1/sessions/mid-cfg-1")
+    assert got.status_code == 200
+    assert got.json()["mid_turn_checkpoint_every_n"] == 2
+    assert got.json()["mid_turn_checkpoint_min_interval_s"] == 15.5
+    cfg = hs.get_session_config("mid-cfg-1")
+    assert cfg is not None
+    gate = ts._bind_mid_turn_gate("mid-cfg-1")
+    assert gate.every_n == 2
+    assert gate.min_interval_s == 15.5

@@ -9,7 +9,7 @@ from typing import Any, Literal
 import os
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import StreamingResponse
 from pydantic import (
@@ -42,6 +42,21 @@ from harness.config import (  # noqa: E402
 )
 from harness.turn import TurnResult, get_turn_service, handle_turn  # noqa: E402
 from harness.cipher import mcp_headers_from_sealed  # noqa: E402
+
+
+# API-edge upload cap — not enforced inside harness/turn.
+def _env_upload_max_bytes() -> int:
+    raw = (os.getenv("FILE_UPLOAD_MAX_BYTES") or "").strip()
+    default = 10 * 1024 * 1024
+    if not raw:
+        return default
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return default
+
+
+FILE_UPLOAD_MAX_BYTES = _env_upload_max_bytes()
 
 API_TITLE = "SuperSupport Harness API"
 API_VERSION = "1.0.0"
@@ -273,30 +288,36 @@ class TurnResponse(BaseModel):
         default=None,
         description="Pending MCP confirmation payload when paused.",
     )
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    context_used: int = 0
+    context_budget: int = 0
+    fill: float = 0.0
 
 
 class CompressTemplatesIn(BaseModel):
     """
-    Optional prompts for history compression. Leave empty to use defaults.
-  ┌──────┬────────────────────────────────────────────────┬────────────────────────────────────────────────────┐
-  │ Fiel │ Role                                           │ When used                                          │
-  │ d    │                                                │                                                    │
-  ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
-  │ prea │ Extra system text for the summarizer (“who you │ Every compress call                                │
-  │ mble │ are / how to write”). Stacked after safety.    │                                                    │
-  ├──────┼───────────────────────────────────────────────┼────────────────────────────────────────────────────┤
-  │ fres │ User prompt for a new note. Needs {content}    │ Default path now — single-shot with no prior       │
-  │ h    │ and {template}.                                │                                                    │
-  ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
-  │ upda │ User prompt for merging into an old note.      │ Only if something still passes a non-empty prior   │
-  │ te   │ Needs {content}, {template}, {bounded_prior}.  │ into summarize (production fold_middle does not)   │
-  ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
-  │ sect │ The required heading layout plugged in as      │ Every compress call (via fresh or update)          │
-  │ ions │ {template}. Needs {summary_budget}.            │                                                    │
-  ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
-  │ hand │ How the finished note is shown to the main     │ After compress, when F4 is injected into context   │
-  │ off  │ agent (not the summarizer). Needs {summary}.   │                                                    │
-  └──────┴────────────────────────────────────────────────┴────────────────────────────────────────────────────┘
+      Optional prompts for history compression. Leave empty to use defaults.
+    ┌──────┬────────────────────────────────────────────────┬────────────────────────────────────────────────────┐
+    │ Fiel │ Role                                           │ When used                                          │
+    │ d    │                                                │                                                    │
+    ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
+    │ prea │ Extra system text for the summarizer (“who you │ Every compress call                                │
+    │ mble │ are / how to write”). Stacked after safety.    │                                                    │
+    ├──────┼───────────────────────────────────────────────┼────────────────────────────────────────────────────┤
+    │ fres │ User prompt for a new note. Needs {content}    │ Default path now — single-shot with no prior       │
+    │ h    │ and {template}.                                │                                                    │
+    ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
+    │ upda │ User prompt for merging into an old note.      │ Only if something still passes a non-empty prior   │
+    │ te   │ Needs {content}, {template}, {bounded_prior}.  │ into summarize (production fold_middle does not)   │
+    ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
+    │ sect │ The required heading layout plugged in as      │ Every compress call (via fresh or update)          │
+    │ ions │ {template}. Needs {summary_budget}.            │                                                    │
+    ├──────┼────────────────────────────────────────────────┼────────────────────────────────────────────────────┤
+    │ hand │ How the finished note is shown to the main     │ After compress, when F4 is injected into context   │
+    │ off  │ agent (not the summarizer). Needs {summary}.   │                                                    │
+    └──────┴────────────────────────────────────────────────┴────────────────────────────────────────────────────┘
     """
 
     preamble: str = Field(
@@ -355,6 +376,8 @@ class CreateSessionRequest(BaseModel):
                         "handoff": "",
                     },
                     "middle_n": 0,
+                    "mid_turn_checkpoint_every_n": 3,
+                    "mid_turn_checkpoint_min_interval_s": 60.0,
                 }
             ]
         }
@@ -413,6 +436,22 @@ class CreateSessionRequest(BaseModel):
             "0 uses the server default Settings.middle_n."
         ),
     )
+    mid_turn_checkpoint_every_n: int = Field(
+        default=3,
+        ge=0,
+        description=(
+            "Append a running checkpoint every N successful tool rounds "
+            "(0 disables N-based mid-turn checkpoints)."
+        ),
+    )
+    mid_turn_checkpoint_min_interval_s: float = Field(
+        default=60.0,
+        ge=0,
+        description=(
+            "Also checkpoint when this many seconds elapsed since the last "
+            "mid-turn snapshot (0 disables time-based mid-turn checkpoints)."
+        ),
+    )
 
 
 class CreateSessionResponse(BaseModel):
@@ -424,6 +463,16 @@ class CreateSessionResponse(BaseModel):
     compress_prompt: str = ""
     compress: CompressTemplatesIn = Field(default_factory=CompressTemplatesIn)
     middle_n: int = 0
+    mid_turn_checkpoint_every_n: int = 3
+    mid_turn_checkpoint_min_interval_s: float = 60.0
+
+
+class DeleteSessionResponse(BaseModel):
+    session_id: str
+    history: int = Field(description="History messages deleted.")
+    config: int = Field(description="Session config docs deleted.")
+    checkpoints: int = Field(description="Checkpoint docs deleted.")
+    files: int = Field(default=0, description="Session file blobs deleted.")
 
 
 class SessionStateResponse(BaseModel):
@@ -572,6 +621,20 @@ def on_startup() -> None:
     get_turn_service().ensure_ready()
 
 
+def _usage_fields(result: TurnResult | None = None) -> dict[str, Any]:
+    if result is not None and (
+        result.total_tokens or result.context_used or result.context_budget
+    ):
+        return {
+            "input_tokens": int(result.input_tokens or 0),
+            "output_tokens": int(result.output_tokens or 0),
+            "total_tokens": int(result.total_tokens or 0),
+            "context_used": int(result.context_used or 0),
+            "context_budget": int(result.context_budget or 0),
+            "fill": float(result.fill or 0.0),
+        }
+    return {}
+
 
 def _mcp_headers_or_400(alias: str | None, credentials: str | None) -> dict[str, str]:
     from fastapi import HTTPException
@@ -580,6 +643,7 @@ def _mcp_headers_or_400(alias: str | None, credentials: str | None) -> dict[str,
         return mcp_headers_from_sealed(alias, credentials)
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
 
 @app.get("/health", operation_id="health", summary="Liveness", tags=["meta"])
 def health():
@@ -618,6 +682,7 @@ def turn(req: TurnRequest):
         status=str(result.status),
         confirmation_id=result.confirmation_id or "",
         pending=result.pending or None,
+        **_usage_fields(result),
     )
 
 
@@ -642,6 +707,12 @@ def turn_stream(req: TurnRequest):
 
         def on_token_clear() -> None:
             q.put({"type": StreamEventType.TOKEN_CLEAR})
+
+        def on_usage(payload: dict) -> None:
+            q.put({"type": StreamEventType.USAGE, **(payload or {})})
+
+        def on_checkpoint(payload: dict) -> None:
+            q.put({"type": StreamEventType.CHECKPOINT, **(payload or {})})
 
         def on_audio_start(sample_rate: int) -> None:
             q.put(
@@ -691,6 +762,8 @@ def turn_stream(req: TurnRequest):
                     on_status=on_status,
                     on_token=on_token,
                     on_token_clear=on_token_clear,
+                    on_usage=on_usage,
+                    on_checkpoint=on_checkpoint,
                     on_audio_start=on_audio_start,
                     on_audio_chunk=on_audio_chunk,
                     on_audio_end=on_audio_end,
@@ -712,6 +785,7 @@ def turn_stream(req: TurnRequest):
                             "type": StreamEventType.FINAL,
                             "reply": result.reply,
                             "session_id": result.session_id,
+                            **_usage_fields(result),
                         }
                     )
             except Exception as exc:  # noqa: BLE001
@@ -755,6 +829,8 @@ def create_session(req: CreateSessionRequest):
             compress_prompt=req.compress_prompt,
             compress=req.compress.model_dump(),
             middle_n=req.middle_n,
+            mid_turn_checkpoint_every_n=req.mid_turn_checkpoint_every_n,
+            mid_turn_checkpoint_min_interval_s=req.mid_turn_checkpoint_min_interval_s,
         )
     except SessionExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -769,6 +845,10 @@ def create_session(req: CreateSessionRequest):
         compress_prompt=cfg.compress_prompt,
         compress=CompressTemplatesIn(**cfg.compress.to_dict()),
         middle_n=int(cfg.middle_n or 0),
+        mid_turn_checkpoint_every_n=int(cfg.mid_turn_checkpoint_every_n),
+        mid_turn_checkpoint_min_interval_s=float(
+            cfg.mid_turn_checkpoint_min_interval_s
+        ),
     )
 
 
@@ -794,7 +874,166 @@ def get_session(session_id: str):
         compress_prompt=cfg.compress_prompt,
         compress=CompressTemplatesIn(**cfg.compress.to_dict()),
         middle_n=int(cfg.middle_n or 0),
+        mid_turn_checkpoint_every_n=int(cfg.mid_turn_checkpoint_every_n),
+        mid_turn_checkpoint_min_interval_s=float(
+            cfg.mid_turn_checkpoint_min_interval_s
+        ),
     )
+
+
+class SessionFileOut(BaseModel):
+    file_id: str
+    name: str
+    mime: str
+    size: int
+    status: str = "active"
+    created_at: str = ""
+
+
+class SessionFileListResponse(BaseModel):
+    session_id: str
+    files: list[SessionFileOut]
+
+
+class SessionFileDeleteResponse(BaseModel):
+    session_id: str
+    file_id: str
+    deleted: bool
+    soft: bool = True
+
+
+def _require_session(session_id: str) -> str:
+    sid = (session_id or "").strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="session_id required")
+    cfg = get_turn_service().session.get_session_config(sid)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="session not found")
+    return sid
+
+
+async def _read_upload_capped(upload: UploadFile, *, max_bytes: int) -> bytes:
+    """Read multipart bytes with an API-edge size cap."""
+    cl = upload.headers.get("content-length") if upload.headers else None
+    if cl:
+        try:
+            if int(cl) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"file too large (max {max_bytes} bytes)",
+                )
+        except ValueError:
+            pass
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        piece = await upload.read(64 * 1024)
+        if not piece:
+            break
+        total += len(piece)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"file too large (max {max_bytes} bytes)",
+            )
+        chunks.append(piece)
+    data = b"".join(chunks)
+    if not data:
+        raise HTTPException(status_code=400, detail="empty file")
+    return data
+
+
+@app.post(
+    "/v1/sessions/{session_id}/files",
+    response_model=SessionFileOut,
+    operation_id="upload_session_file",
+    summary="Upload a session file (bytes)",
+    tags=["sessions"],
+)
+async def upload_session_file(
+    session_id: str,
+    file: UploadFile = File(..., description="Raw file bytes"),
+):
+    """Accept file bytes, store blob, register ledger ``files`` pointer.
+
+    Size limit is API-only (``FILE_UPLOAD_MAX_BYTES``, default 10MiB).
+    """
+    sid = _require_session(session_id)
+    data = await _read_upload_capped(file, max_bytes=FILE_UPLOAD_MAX_BYTES)
+    name = (file.filename or "").strip() or "upload.bin"
+    mime = (file.content_type or "").strip() or "application/octet-stream"
+    try:
+        file_id, meta = get_turn_service().session.register_file(
+            sid, name=name, mime=mime, data=data
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return SessionFileOut(
+        file_id=file_id,
+        name=meta.name,
+        mime=meta.mime,
+        size=meta.size,
+        status=meta.status,
+        created_at=meta.created_at,
+    )
+
+
+@app.get(
+    "/v1/sessions/{session_id}/files",
+    response_model=SessionFileListResponse,
+    operation_id="list_session_files",
+    summary="List session files",
+    tags=["sessions"],
+)
+def list_session_files(session_id: str):
+    sid = _require_session(session_id)
+    files = get_turn_service().session.list_files(sid)
+    return SessionFileListResponse(
+        session_id=sid,
+        files=[SessionFileOut(**f) for f in files],
+    )
+
+
+@app.delete(
+    "/v1/sessions/{session_id}/files/{file_id}",
+    response_model=SessionFileDeleteResponse,
+    operation_id="delete_session_file",
+    summary="Soft-delete a session file",
+    tags=["sessions"],
+)
+def delete_session_file(session_id: str, file_id: str):
+    sid = _require_session(session_id)
+    deleted = get_turn_service().session.delete_file(sid, file_id, soft=True)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="file not found")
+    return SessionFileDeleteResponse(
+        session_id=sid, file_id=file_id, deleted=True, soft=True
+    )
+
+
+@app.delete(
+    "/v1/sessions/{session_id}",
+    response_model=DeleteSessionResponse,
+    operation_id="delete_session",
+    summary="Delete session history + config (+ checkpoints)",
+    tags=["sessions"],
+)
+def delete_session(session_id: str):
+    """Purge session-scoped data from OpenSearch.
+
+    Deletes conversation history, session config revisions, and checkpoints.
+    Does not remove USER.md / AGENT.md or mem0 LTM (those are per-user).
+    """
+    from fastapi import HTTPException
+
+    sid = (session_id or "").strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="session_id required")
+    try:
+        counts = get_turn_service().session.delete_session(sid)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return DeleteSessionResponse(session_id=sid, **counts)
 
 
 @app.get(
@@ -981,6 +1220,12 @@ def turn_resume(req: TurnResumeRequest):
         def on_token_clear() -> None:
             q.put({"type": StreamEventType.TOKEN_CLEAR})
 
+        def on_usage(payload: dict) -> None:
+            q.put({"type": StreamEventType.USAGE, **(payload or {})})
+
+        def on_checkpoint(payload: dict) -> None:
+            q.put({"type": StreamEventType.CHECKPOINT, **(payload or {})})
+
         def on_audio_start(sample_rate: int) -> None:
             q.put(
                 {
@@ -1017,6 +1262,8 @@ def turn_resume(req: TurnResumeRequest):
                     on_status=on_status,
                     on_token=on_token,
                     on_token_clear=on_token_clear,
+                    on_usage=on_usage,
+                    on_checkpoint=on_checkpoint,
                     on_audio_start=on_audio_start,
                     on_audio_chunk=on_audio_chunk,
                     on_audio_end=on_audio_end,
@@ -1057,6 +1304,7 @@ def turn_resume(req: TurnResumeRequest):
                             "type": StreamEventType.FINAL,
                             "reply": result.reply,
                             "session_id": result.session_id,
+                            **_usage_fields(result),
                         }
                     )
             except Exception as exc:  # noqa: BLE001

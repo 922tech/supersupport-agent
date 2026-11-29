@@ -20,6 +20,7 @@ class CheckpointStatus(StrEnum):
     COMPLETE = "complete"
     AWAITING_CONFIRMATION = "awaiting_confirmation"
     SUPERSEDED = "superseded"
+    RUNNING = "running"
 
 
 class StreamEventType(StrEnum):
@@ -28,6 +29,8 @@ class StreamEventType(StrEnum):
     STATUS = "status"
     TOKEN = "token"
     TOKEN_CLEAR = "token_clear"
+    USAGE = "usage"
+    CHECKPOINT = "checkpoint"
     AUDIO_START = "audio.start"
     AUDIO = "audio"
     AUDIO_END = "audio.end"

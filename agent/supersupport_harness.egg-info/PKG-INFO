@@ -37,6 +37,8 @@ Requires-Dist: langgraph-checkpoint==2.1.2
 Requires-Dist: langgraph-prebuilt==0.1.8
 Requires-Dist: langgraph-sdk==0.1.74
 Requires-Dist: langsmith==0.3.45
+Requires-Dist: cryptography>=42
+Requires-Dist: mcp==1.12.4
 Requires-Dist: mem0ai==2.2.1
 Requires-Dist: numpy==2.4.6
 Requires-Dist: openai==1.109.1
@@ -84,7 +86,25 @@ Requires-Dist: watchfiles==1.3.0
 Requires-Dist: websockets==17.2
 Requires-Dist: wrapt==1.17.3
 Requires-Dist: zstandard==0.23.0
+Provides-Extra: livekit
+Requires-Dist: livekit-agents[openai,silero]>=1.8.9; extra == "livekit"
+Requires-Dist: livekit-api>=1.0; extra == "livekit"
+Requires-Dist: openai<4,>=3.28; extra == "livekit"
 Provides-Extra: dev
 Requires-Dist: mypy==2.4.0; extra == "dev"
+Requires-Dist: pytest>=7.4; extra == "dev"
+Requires-Dist: pytest-asyncio>=0.23; extra == "dev"
+Requires-Dist: behave>=1.2.6; extra == "dev"
+Requires-Dist: httpx>=0.27; extra == "dev"
 
 # SuperSupport harness
+
+## Tests
+
+```bash
+./scripts/run_tests.sh
+# or: pip install -e ".[dev]" && pytest
+```
+
+Unit: MCP normalize / X25519 sealed creds / TurnScope→McpClient / checkpoint secret strip.
+E2E: `POST /v1/sessions` → turn stream → HITL pause → resume with re-sent credentials.

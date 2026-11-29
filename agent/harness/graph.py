@@ -44,6 +44,7 @@ from harness.repos.history import HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
 from harness.enums import CheckpointStatus
+from harness.mid_turn import checkpoint_after_successful_tool_round
 from harness.state import AgentState
 from harness.tools import CORE_TOOLS, get_agent_tools
 
@@ -174,6 +175,7 @@ class SupportAgentGraph:
                     name=name or None,
                 )
             )
+        checkpoint_after_successful_tool_round(dict(state), tool_messages)
         return {
             "messages": tool_messages,
             "status": CheckpointStatus.COMPLETE,

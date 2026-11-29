@@ -37,6 +37,7 @@ _checkpoint_repo: OpenSearchCheckpointRepository | None = None
 _resume_claim_repo: OpenSearchResumeClaimRepository | None = None
 _memory_repo: SessionMemoryRepository | None = None
 _ledger_repo: SessionLedgerRepository | None = None
+_file_store = None
 _session_config_repo: SessionConfigRepository | None = None
 _ltm_repo: Mem0LongTermMemoryRepository | None = None
 _kb_retriever: OpenSearchKbRetriever | None = None
@@ -139,6 +140,22 @@ def get_ledger_repo() -> SessionLedgerRepository:
 
             _ledger_repo = OpenSearchSessionLedgerRepository(client=client)
         return _ledger_repo
+
+
+def get_file_store():
+    # TODO
+    """Local blob store for session files (under SESSION_DATA_DIR/files)."""
+    global _file_store
+    if _file_store is not None:
+        return _file_store
+    with _lock:
+        if _file_store is None:
+            from harness.config import get_settings
+            from harness.repos.ledger import LocalFileStore
+
+            root = get_settings().session_data_dir / "files"
+            _file_store = LocalFileStore(root)
+        return _file_store
 
 
 def get_session_config_repo() -> SessionConfigRepository:

@@ -11,7 +11,7 @@ from harness.enums import MCP_TOOLS_ALL
 from harness.tools.mcp_client import get_mcp_client
 from harness.session import normalize_mcp_servers
 from harness.state import checkpoint_doc
-from harness.turn import _headers_from_encrypted
+from harness.cipher import mcp_headers_from_sealed
 from harness.turn_scope import (
     bind_turn_scope,
     make_turn_scope,
@@ -75,10 +75,10 @@ class TestCipherAndHeaders:
         alias, _keys = mcp_keypair
         headers = {"Authorization": "Bearer abc", "X-Tenant": "t1"}
         sealed = encrypt_mcp_credentials(alias, headers)
-        assert _headers_from_encrypted(alias, sealed) == headers
-        assert _headers_from_encrypted(None, None) == {}
+        assert mcp_headers_from_sealed(alias, sealed) == headers
+        assert mcp_headers_from_sealed(None, None) == {}
         with pytest.raises(ValueError):
-            _headers_from_encrypted(alias, None)
+            mcp_headers_from_sealed(alias, None)
 
 
 class TestTurnScopeAndClient:
@@ -121,3 +121,96 @@ class TestCheckpointNoSecrets:
             "credentials",
         ):
             assert k not in doc
+
+
+class TestMcpCatalogErrorDetail:
+    def test_list_mcp_tools_flattens_exception_group(self, monkeypatch):
+        import json
+        from harness.tools import catalog
+
+        class _Boom(Exception):
+            def __init__(self):
+                super().__init__("outer")
+                self.exceptions = (ValueError("a"), RuntimeError("b"))
+
+        class _Client:
+            def list_server_names(self):
+                return ["s"]
+
+            def list_tools(self, name):
+                raise _Boom()
+
+        import harness.tools.mcp_client as mcp_mod
+
+        monkeypatch.setattr(mcp_mod, "get_mcp_client", lambda: _Client())
+        out = json.loads(catalog.list_mcp_tools.invoke({"server": "s"}))
+        assert out["ok"] is False
+        assert "ValueError: a" in out["error"]
+        assert "RuntimeError: b" in out["error"]
+
+    def test_call_mcp_tool_flattens_exception_group(self, monkeypatch):
+        import json
+        from harness.enums import ApprovalMode
+        from harness.hitl import ToolCategory
+        from harness.tools import catalog
+        from harness.turn_scope import bind_turn_scope, make_turn_scope
+
+        class _Boom(Exception):
+            def __init__(self):
+                super().__init__("outer")
+                self.exceptions = (OSError("down"),)
+
+        class _Client:
+            def list_server_names(self):
+                return ["s"]
+
+            def classify_tool(self, *a, **k):
+                return ToolCategory.READ
+
+            def validate_tool_arguments(self, *a, **k):
+                return None
+
+            def call_tool(self, *a, **k):
+                raise _Boom()
+
+        import harness.tools.mcp_client as mcp_mod
+
+        monkeypatch.setattr(mcp_mod, "get_mcp_client", lambda: _Client())
+        with bind_turn_scope(
+            make_turn_scope(
+                session_id="mcp-err",
+                user_id="u",
+                approval_mode=ApprovalMode.AUTO,
+                mcp_tools={"s": ["ping"]},
+            )
+        ):
+            out = json.loads(
+                catalog.call_mcp_tool.invoke(
+                    {
+                        "server": "s",
+                        "tool_name": "ping",
+                        "arguments_json": "{}",
+                    }
+                )
+            )
+        assert out["ok"] is False
+        assert "OSError: down" in out["error"]
+
+
+class TestLlmStreamUsage:
+    def test_openrouter_factory_enables_stream_usage(self, monkeypatch):
+        captured: dict = {}
+
+        class _FakeChat:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+            def bind_tools(self, tools):
+                return self
+
+        monkeypatch.setattr("harness.llm.ChatOpenAI", _FakeChat)
+        from harness.config import get_settings
+        from harness.llm import OpenRouterChatFactory
+
+        OpenRouterChatFactory(settings=get_settings()).create(tools=None)
+        assert captured.get("stream_usage") is True

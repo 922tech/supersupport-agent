@@ -134,11 +134,37 @@ class McpClient:
     @asynccontextmanager
     async def _session(self, url: str) -> AsyncIterator[ClientSession]:
         headers = dict(self._headers) or None
+
+        def _httpx_client_factory(
+            headers: dict[str, str] | None = None,
+            timeout: Any = None,
+            auth: Any = None,
+        ):
+            # TODO: why is this needed why not just no_proxu?
+            # Ignore process HTTP(S)_PROXY — compose/host proxies break
+            # in-container calls to 127.0.0.1 MCP endpoints.
+            import httpx
+
+            kwargs: dict[str, Any] = {
+                "follow_redirects": True,
+                "trust_env": False,
+            }
+            if timeout is None:
+                kwargs["timeout"] = httpx.Timeout(30.0)
+            else:
+                kwargs["timeout"] = timeout
+            if headers:
+                kwargs["headers"] = headers
+            if auth is not None:
+                kwargs["auth"] = auth
+            return httpx.AsyncClient(**kwargs)
+
         async with streamablehttp_client(
             url,
             headers=headers,
             timeout=self._timeout,
             sse_read_timeout=self._sse_read_timeout,
+            httpx_client_factory=_httpx_client_factory,
         ) as (read, write, _get_session_id):
             async with ClientSession(
                 read,

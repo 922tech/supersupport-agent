@@ -24,6 +24,18 @@ token_emitter: ContextVar[TokenEmitter | None] = ContextVar(
     "token_emitter", default=None
 )
 
+# Optional usage callback (API input/output tokens + context fill)
+UsageEmitter = Callable[[dict], None]
+usage_emitter: ContextVar[UsageEmitter | None] = ContextVar(
+    "usage_emitter", default=None
+)
+
+# Optional mid-turn checkpoint callback (running snapshots)
+CheckpointEmitter = Callable[[dict], None]
+checkpoint_emitter: ContextVar[CheckpointEmitter | None] = ContextVar(
+    "checkpoint_emitter", default=None
+)
+
 # Clear streamed draft (e.g. before tool-call status replaces a partial reply)
 ClearEmitter = Callable[[], None]
 token_clear_emitter: ContextVar[ClearEmitter | None] = ContextVar(
@@ -83,6 +95,30 @@ def emit_token_clear() -> None:
     if fn is not None:
         try:
             fn()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def emit_usage(payload: dict) -> None:
+    """Push cumulative usage / context fill for the current turn."""
+    if not payload:
+        return
+    fn = usage_emitter.get()
+    if fn is not None:
+        try:
+            fn(dict(payload))
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def emit_checkpoint(payload: dict) -> None:
+    """Push a mid-turn running checkpoint event to the host."""
+    if not payload:
+        return
+    fn = checkpoint_emitter.get()
+    if fn is not None:
+        try:
+            fn(dict(payload))
         except Exception:  # noqa: BLE001
             pass
 

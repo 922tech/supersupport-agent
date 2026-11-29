@@ -133,6 +133,11 @@ def checkpoint_doc(
         ),
         "was_compressed": bool(state.get("was_compressed")),
     }
+    if "tool_rounds" in state and state.get("tool_rounds") is not None:
+        try:
+            doc["tool_rounds"] = int(state.get("tool_rounds") or 0)
+        except (TypeError, ValueError):
+            doc["tool_rounds"] = 0
     through = state.get("compressed_through")
     try:
         doc["compressed_through"] = (

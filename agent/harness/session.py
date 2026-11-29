@@ -15,7 +15,9 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from harness.checkpoint_worker import CheckpointJob, CheckpointPersistWorker
 from harness.clients import (
     get_checkpoint_repo,
+    get_file_store,
     get_history_repo,
+    get_ledger_repo,
     get_ltm_repo,
     get_memory_repo,
     get_resume_claim_repo,
@@ -37,6 +39,13 @@ from harness.repos.checkpoint import CheckpointRepository, ResumeClaimRepository
 from harness.repos.history import HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
+from harness.repos.ledger import (
+    FileMeta,
+    LocalFileStore,
+    SessionLedgerRepository,
+    build_file_meta,
+    new_file_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +100,9 @@ class SessionConfig:
     compress: CompressTemplates = field(default_factory=CompressTemplates)
     # Middle-window size before compression; 0 → server Settings.middle_n.
     middle_n: int = 0
+    # Mid-turn running checkpoints during long ReAct loops.
+    mid_turn_checkpoint_every_n: int = 3
+    mid_turn_checkpoint_min_interval_s: float = 60.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -105,6 +117,10 @@ class SessionConfig:
             if isinstance(self.compress, CompressTemplates)
             else CompressTemplates.from_dict(self.compress).to_dict(),
             "middle_n": int(self.middle_n or 0),
+            "mid_turn_checkpoint_every_n": int(self.mid_turn_checkpoint_every_n),
+            "mid_turn_checkpoint_min_interval_s": float(
+                self.mid_turn_checkpoint_min_interval_s
+            ),
         }
 
     @classmethod
@@ -132,6 +148,18 @@ class SessionConfig:
         except (TypeError, ValueError):
             middle_n = 0
         middle_n = max(0, middle_n)
+        try:
+            every_n = int(data.get("mid_turn_checkpoint_every_n", 3))
+        except (TypeError, ValueError):
+            every_n = 3
+        every_n = max(0, every_n)
+        try:
+            min_interval = float(
+                data.get("mid_turn_checkpoint_min_interval_s", 60.0)
+            )
+        except (TypeError, ValueError):
+            min_interval = 60.0
+        min_interval = max(0.0, min_interval)
         return cls(
             session_id=sid,
             system_prompt=str(data.get("system_prompt") or ""),
@@ -146,6 +174,8 @@ class SessionConfig:
                 data.get("compress") if isinstance(data.get("compress"), Mapping) else {}
             ),
             middle_n=middle_n,
+            mid_turn_checkpoint_every_n=every_n,
+            mid_turn_checkpoint_min_interval_s=min_interval,
         )
 
 
@@ -164,6 +194,8 @@ class HarnessSession:
         ltm_worker: LtmUpdateWorker | None = None,
         checkpoint_worker: CheckpointPersistWorker | None = None,
         session_configs: Any | None = None,
+        ledger: SessionLedgerRepository | None = None,
+        file_store: LocalFileStore | None = None,
         system_prompt: str | None = None,
     ) -> None:
         self.history = history or get_history_repo()
@@ -172,6 +204,8 @@ class HarnessSession:
         self.checkpoint = checkpoint or get_checkpoint_repo()
         self.resume_claims = resume_claims or get_resume_claim_repo()
         self.session_configs = session_configs or get_session_config_repo()
+        self.ledger = ledger or get_ledger_repo()
+        self.file_store = file_store or get_file_store()
         self.history_worker = history_worker or HistoryPersistWorker(self.history)
         self.ltm_worker = ltm_worker or LtmUpdateWorker(self.ltm)
         self.checkpoint_worker = checkpoint_worker or CheckpointPersistWorker(
@@ -194,6 +228,7 @@ class HarnessSession:
         self.resume_claims.ensure_ready()
         self.memory.ensure_ready()
         self.session_configs.ensure_ready()
+        self.ledger.ensure_ready()
         self.history_worker.start()
         self.ltm_worker.start()
         self.checkpoint_worker.start()
@@ -581,19 +616,63 @@ class HarnessSession:
         return self.checkpoint.append(sid, snap, refresh=True)
 
     def supersede_if_pending(self, session_id: str) -> bool:
-        """If latest checkpoint is awaiting_confirmation, mark superseded. Returns True if did."""
+        """If latest is awaiting_confirmation or running, mark superseded. Returns True if did."""
         sid = (session_id or "").strip()
         if not sid:
             return False
         latest = self.checkpoint.get_latest(sid)
-        if not latest or (latest.get("status") or "") != str(
-            CheckpointStatus.AWAITING_CONFIRMATION
-        ):
+        status = str((latest or {}).get("status") or "")
+        if not latest or status not in {
+            str(CheckpointStatus.AWAITING_CONFIRMATION),
+            str(CheckpointStatus.RUNNING),
+        }:
             return False
         snap = dict(latest)
         snap["status"] = str(CheckpointStatus.SUPERSEDED)
         self.checkpoint.append(sid, snap, refresh=True)
         return True
+
+    def append_running_checkpoint(
+        self,
+        session_id: str,
+        *,
+        user_id: str,
+        user_text: str,
+        turn_out: dict[str, Any],
+        messages: list[Any],
+        approval_mode: ApprovalMode | str = ApprovalMode.CONFIRM,
+        tool_rounds: int = 0,
+    ) -> dict[str, Any]:
+        """Sync append a mid-turn ``running`` checkpoint; return stream payload."""
+        from langchain_core.messages import messages_to_dict
+
+        sid = (session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id required")
+        try:
+            messages_json = json.dumps(
+                messages_to_dict(list(messages or [])), ensure_ascii=False
+            )
+        except Exception:  # noqa: BLE001
+            messages_json = "[]"
+        snap = self.checkpoint_snapshot(
+            sid,
+            user_text,
+            "",
+            turn_out,
+            user_id=user_id,
+            approval_mode=str(approval_mode),
+            status=CheckpointStatus.RUNNING,
+            messages_json=messages_json,
+        )
+        snap["tool_rounds"] = int(tool_rounds or 0)
+        doc_id = self.checkpoint.append(sid, snap, refresh=True)
+        return {
+            "checkpoint_id": str(snap.get("checkpoint_id") or doc_id),
+            "session_id": sid,
+            "status": str(CheckpointStatus.RUNNING),
+            "tool_rounds": int(tool_rounds or 0),
+        }
 
     def get_confirmation_checkpoint(
         self, session_id: str, confirmation_id: str
@@ -741,6 +820,8 @@ class HarnessSession:
         compress_prompt: str = "",
         compress: CompressTemplates | Mapping[str, Any] | None = None,
         middle_n: int = 0,
+        mid_turn_checkpoint_every_n: int = 3,
+        mid_turn_checkpoint_min_interval_s: float = 60.0,
         overwrite: bool = False,
     ) -> SessionConfig:
         """Bootstrap a session: F0 system_prompt + MCP server name→URL map."""
@@ -754,8 +835,104 @@ class HarnessSession:
             compress_prompt=compress_prompt,
             compress=compress,
             middle_n=middle_n,
+            mid_turn_checkpoint_every_n=mid_turn_checkpoint_every_n,
+            mid_turn_checkpoint_min_interval_s=mid_turn_checkpoint_min_interval_s,
             overwrite=overwrite,
         )
+
+    def register_file(
+        self,
+        session_id: str,
+        *,
+        name: str,
+        mime: str,
+        data: bytes,
+    ) -> tuple[str, FileMeta]:
+        """Store file bytes and register pointer under ledger ``files``."""
+        sid = normalize_session_id(session_id)
+        if data is None:
+            raise ValueError("data required")
+        if not isinstance(data, (bytes, bytearray)):
+            raise ValueError("data must be bytes")
+        raw = bytes(data)
+        if len(raw) == 0:
+            raise ValueError("empty file")
+        fid = new_file_id()
+        self.file_store.put(sid, fid, raw)
+        meta = build_file_meta(name=name, mime=mime, size=len(raw))
+        try:
+            self.ledger.upsert_file(sid, fid, meta)
+        except Exception:
+            self.file_store.delete(sid, fid)
+            raise
+        return fid, meta
+
+    def list_files(
+        self, session_id: str, *, include_pending_delete: bool = False
+    ) -> list[dict[str, Any]]:
+        sid = normalize_session_id(session_id)
+        doc = self.ledger.get(sid)
+        out: list[dict[str, Any]] = []
+        for fid, meta in sorted(doc.files.items(), key=lambda kv: kv[0]):
+            if not include_pending_delete and meta.status != "active":
+                continue
+            item = meta.model_dump()
+            item["file_id"] = fid
+            out.append(item)
+        return out
+
+    def read_file(self, session_id: str, file_id: str) -> tuple[FileMeta, bytes]:
+        sid = normalize_session_id(session_id)
+        doc = self.ledger.get(sid)
+        meta = doc.files.get((file_id or "").strip())
+        if meta is None:
+            raise FileNotFoundError("file not found")
+        if meta.status != "active":
+            raise FileNotFoundError("file not available")
+        data = self.file_store.get(sid, file_id)
+        return meta, data
+
+    def delete_file(self, session_id: str, file_id: str, *, soft: bool = True) -> bool:
+        sid = normalize_session_id(session_id)
+        fid = (file_id or "").strip()
+        doc = self.ledger.get(sid)
+        if fid not in doc.files:
+            return False
+        if soft:
+            self.ledger.set_file_status(sid, fid, "pending_delete")
+            return True
+        self.ledger.remove_file(sid, fid)
+        self.file_store.delete(sid, fid)
+        return True
+
+    def delete_session(self, session_id: str) -> dict[str, int]:
+        """Remove session-scoped OpenSearch data: history, config, checkpoints.
+
+        Also purges session file blobs. Does not delete cross-session USER.md /
+        AGENT.md or mem0 LTM. Ledger precision entries are left in place; file
+        pointers are cleared.
+        """
+        # TODO: make this soft delete & enqueue job for it
+        sid = normalize_session_id(session_id)
+        if not sid:
+            raise ValueError("session_id required")
+        history_deleted = int(self.history.delete_session(sid) or 0)
+        config_deleted = int(self.session_configs.delete(sid) or 0)
+        checkpoint_deleted = int(self.checkpoint.delete_session(sid) or 0)
+        files_deleted = int(self.file_store.delete_session(sid) or 0)
+        # drop file pointers; keep precision entries
+        try:
+            doc = self.ledger.get(sid)
+            for fid in list(doc.files.keys()):
+                self.ledger.remove_file(sid, fid)
+        except Exception:  # noqa: BLE001
+            logger.exception("ledger file pointer cleanup failed session=%s", sid)
+        return {
+            "history": history_deleted,
+            "config": config_deleted,
+            "checkpoints": checkpoint_deleted,
+            "files": files_deleted,
+        }
 
     def get_mcp_servers(self, session_id: str) -> dict[str, str]:
         cfg = self.get_session_config(session_id)

@@ -129,6 +129,12 @@ class InMemoryHistoryRepository(HistoryRepository):
         ]
         return hits[:top_k]
 
+    def delete_session(self, session_id: str) -> int:
+        sid = (session_id or "").strip()
+        rows = self._rows.pop(sid, [])
+        self._turn.pop(sid, None)
+        return len(rows)
+
 
 class InMemoryCheckpointRepository(CheckpointRepository):
     def __init__(self) -> None:
@@ -166,6 +172,10 @@ class InMemoryCheckpointRepository(CheckpointRepository):
                 return dict(doc)
         return None
 
+    def delete_session(self, session_id: str) -> int:
+        sid = (session_id or "").strip()
+        rows = self._docs.pop(sid, [])
+        return len(rows)
 
 
 class LaggyCheckpointRepository(InMemoryCheckpointRepository):
@@ -178,6 +188,11 @@ class LaggyCheckpointRepository(InMemoryCheckpointRepository):
     def __init__(self) -> None:
         super().__init__()
         self._pending: dict[str, list[dict[str, Any]]] = {}
+
+    def delete_session(self, session_id: str) -> int:
+        sid = (session_id or "").strip()
+        pending = self._pending.pop(sid, [])
+        return super().delete_session(sid) + len(pending)
 
     def append(
         self, session_id: str, snapshot: dict[str, Any], *, refresh: bool = False
@@ -301,6 +316,8 @@ class InMemorySessionConfigRepository:
         compress_prompt: str = "",
         compress=None,
         middle_n: int = 0,
+        mid_turn_checkpoint_every_n: int = 3,
+        mid_turn_checkpoint_min_interval_s: float = 60.0,
         overwrite: bool = False,
     ) -> SessionConfig:
         from harness.compress_templates import CompressTemplates, validate_compress_templates
@@ -320,6 +337,22 @@ class InMemorySessionConfigRepository:
             raise ValueError("middle_n must be an integer") from exc
         if mid < 0:
             raise ValueError("middle_n must be >= 0")
+        try:
+            every_n = int(mid_turn_checkpoint_every_n)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "mid_turn_checkpoint_every_n must be an integer"
+            ) from exc
+        if every_n < 0:
+            raise ValueError("mid_turn_checkpoint_every_n must be >= 0")
+        try:
+            min_interval = float(mid_turn_checkpoint_min_interval_s)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "mid_turn_checkpoint_min_interval_s must be a number"
+            ) from exc
+        if min_interval < 0:
+            raise ValueError("mid_turn_checkpoint_min_interval_s must be >= 0")
         if isinstance(compress, CompressTemplates):
             templates = compress
         else:
@@ -337,8 +370,17 @@ class InMemorySessionConfigRepository:
             compress_prompt=(compress_prompt or "").strip(),
             compress=templates,
             middle_n=mid,
+            mid_turn_checkpoint_every_n=every_n,
+            mid_turn_checkpoint_min_interval_s=min_interval,
         )
         if not cfg.system_prompt:
             raise ValueError("system_prompt is required")
         self._latest[sid] = cfg.to_dict()
         return cfg
+
+    def delete(self, session_id: str) -> int:
+        sid = normalize_session_id(session_id)
+        if sid in self._latest:
+            del self._latest[sid]
+            return 1
+        return 0

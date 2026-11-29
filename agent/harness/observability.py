@@ -344,10 +344,12 @@ def make_langfuse_handler(
             )
 
     try:
-        return CleanLangfuseHandler(
-            update_trace=update_trace,
-            trace_context=trace_context,
-        )
+        # Langfuse v3 CallbackHandler only accepts public_key + trace_context
+        # (update_trace was removed — passing it yields zero nested LLM/tool spans).
+        kwargs: dict[str, Any] = {}
+        if trace_context:
+            kwargs["trace_context"] = trace_context
+        return CleanLangfuseHandler(**kwargs)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Langfuse CleanLangfuseHandler init failed: %s", exc)
         return None
@@ -415,22 +417,16 @@ def langfuse_turn(
                 metadata={"session_id": session_id},
             ):
                 try:
-                    root.update_trace(
-                        name="supersupport-turn",
-                        session_id=session_id,
-                        user_id=user_id,
-                        tags=tags,
-                        input=turn_input,
-                    )
+                    root.set_trace_io(input=turn_input)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Langfuse update_trace failed: %s", exc)
+                    logger.warning("Langfuse set_trace_io failed: %s", exc)
 
                 try:
                     yield config
                 except Exception as exc:
                     try:
                         root.update(output={"error": str(exc)}, level="ERROR")
-                        root.update_trace(output={"error": str(exc)})
+                        root.set_trace_io(output={"error": str(exc)})
                     except Exception:  # noqa: BLE001
                         pass
                     raise
@@ -489,8 +485,16 @@ def set_turn_output(config: dict[str, Any], *, reply: str) -> None:
         from langfuse import get_client
 
         client = get_client()
-        client.update_current_span(output={"reply": reply})
-        client.update_current_trace(output={"reply": reply})
+        payload = {"reply": reply}
+        try:
+            client.update_current_span(output=payload)
+        except Exception:  # noqa: BLE001
+            pass
+        # v3: use set_current_trace_io (update_current_trace was removed).
+        try:
+            client.set_current_trace_io(output=payload)
+        except Exception:  # noqa: BLE001
+            pass
     except Exception as exc:  # noqa: BLE001
         logger.warning("Langfuse set_turn_output failed: %s", exc)
     else:

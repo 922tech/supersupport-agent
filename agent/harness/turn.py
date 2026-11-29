@@ -15,6 +15,17 @@ from harness.enums import ApprovalMode, CheckpointStatus
 from harness.graph import SupportAgentGraph
 from harness.hitl import PendingConfirmation, ResumeClaim
 from harness.i18n import t
+from harness.usage import (
+    TurnUsageMeter,
+    bind_turn_usage,
+    get_turn_usage,
+    reset_turn_usage,
+)
+from harness.mid_turn import (
+    MidTurnCheckpointGate,
+    bind_mid_turn_gate,
+    reset_mid_turn_gate,
+)
 from harness.runtime import (
     AudioAbortEmitter,
     AudioChunkEmitter,
@@ -23,6 +34,8 @@ from harness.runtime import (
     ClearEmitter,
     StatusEmitter,
     TokenEmitter,
+    CheckpointEmitter,
+    UsageEmitter,
     audio_abort_emitter,
     audio_chunk_emitter,
     audio_end_emitter,
@@ -30,6 +43,8 @@ from harness.runtime import (
     status_emitter,
     token_clear_emitter,
     token_emitter,
+    checkpoint_emitter,
+    usage_emitter,
     tts_enabled,
 )
 from harness.session import HarnessSession, get_harness_session
@@ -57,7 +72,27 @@ class TurnResult:
     pending: dict[str, Any] = field(default_factory=dict)
     timed_out: bool = False
     timeout_message: str = ""
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    context_used: int = 0
+    context_budget: int = 0
+    fill: float = 0.0
 
+
+
+def _apply_usage(result: TurnResult) -> TurnResult:
+    meter = get_turn_usage()
+    if meter is None:
+        return result
+    snap = meter.snapshot()
+    result.input_tokens = snap.input_tokens
+    result.output_tokens = snap.output_tokens
+    result.total_tokens = snap.total_tokens
+    result.context_used = snap.context_used
+    result.context_budget = snap.context_budget
+    result.fill = snap.fill
+    return result
 
 
 class TurnService:
@@ -101,6 +136,35 @@ class TurnService:
 
         threading.Thread(target=_warmup, name="harness-warmup", daemon=True).start()
 
+
+    def _bind_mid_turn_gate(self, session_id: str = "") -> MidTurnCheckpointGate:
+        from harness.turn_scope import active_approval_mode
+
+        cfg = self._session.get_session_config(session_id) if session_id else None
+        every_n = 3 if cfg is None else int(cfg.mid_turn_checkpoint_every_n)
+        min_interval = (
+            60.0 if cfg is None else float(cfg.mid_turn_checkpoint_min_interval_s)
+        )
+
+        def persist(state, tool_messages, *, tool_rounds: int = 0):
+            msgs = list(state.get("messages") or []) + list(tool_messages or [])
+            return self._session.append_running_checkpoint(
+                str(state.get("session_id") or ""),
+                user_id=str(state.get("user_id") or ""),
+                user_text=str(state.get("user_text") or ""),
+                turn_out=dict(state),
+                messages=msgs,
+                approval_mode=active_approval_mode(),
+                tool_rounds=int(tool_rounds or 0),
+            )
+
+        return MidTurnCheckpointGate(
+            every_n=every_n,
+            min_interval_s=min_interval,
+            persist=persist,
+        )
+
+
     def handle(
         self,
         text: str,
@@ -117,6 +181,8 @@ class TurnService:
         on_status: StatusEmitter | None = None,
         on_token: TokenEmitter | None = None,
         on_token_clear: ClearEmitter | None = None,
+        on_usage: UsageEmitter | None = None,
+        on_checkpoint: CheckpointEmitter | None = None,
         on_audio_start: AudioStartEmitter | None = None,
         on_audio_chunk: AudioChunkEmitter | None = None,
         on_audio_end: AudioEndEmitter | None = None,
@@ -126,10 +192,10 @@ class TurnService:
         sid = (session_id or "").strip() or str(uuid.uuid4())
         user_text = (text or "").strip()
         if not user_text:
-            return TurnResult(
+            return _apply_usage(TurnResult(
                 reply=t("empty_utterance", locale),
                 session_id=sid,
-            )
+            ))
 
         cfg = self._session.get_session_config(sid)
         scope = make_turn_scope(
@@ -146,6 +212,10 @@ class TurnService:
         status_token = status_emitter.set(on_status)
         tok_token = token_emitter.set(on_token)
         clear_token = token_clear_emitter.set(on_token_clear)
+        usage_token = usage_emitter.set(on_usage)
+        meter_token = bind_turn_usage(TurnUsageMeter())
+        ckpt_token = checkpoint_emitter.set(on_checkpoint)
+        mid_token = bind_mid_turn_gate(self._bind_mid_turn_gate(sid))
         astart = audio_start_emitter.set(on_audio_start)
         achunk = audio_chunk_emitter.set(on_audio_chunk)
         aend = audio_end_emitter.set(on_audio_end)
@@ -202,7 +272,7 @@ class TurnService:
                 )
                 if paused is not None:
                     run_after_turn(self._hooks, hook_args, paused)
-                    return paused
+                    return _apply_usage(paused)
 
                 self._session.commit_turn(
                     sid,
@@ -216,7 +286,7 @@ class TurnService:
                 )
                 result = TurnResult(reply=reply or "", session_id=sid)
                 run_after_turn(self._hooks, hook_args, result)
-                return result
+                return _apply_usage(result)
         finally:
             reset_active_patch(patch_token)
             tts_enabled.reset(speak_token)
@@ -224,6 +294,10 @@ class TurnService:
             audio_end_emitter.reset(aend)
             audio_chunk_emitter.reset(achunk)
             audio_start_emitter.reset(astart)
+            reset_mid_turn_gate(mid_token)
+            checkpoint_emitter.reset(ckpt_token)
+            reset_turn_usage(meter_token)
+            usage_emitter.reset(usage_token)
             token_clear_emitter.reset(clear_token)
             token_emitter.reset(tok_token)
             status_emitter.reset(status_token)
@@ -313,6 +387,8 @@ class TurnService:
         on_status: StatusEmitter | None = None,
         on_token: TokenEmitter | None = None,
         on_token_clear: ClearEmitter | None = None,
+        on_usage: UsageEmitter | None = None,
+        on_checkpoint: CheckpointEmitter | None = None,
         on_audio_start: AudioStartEmitter | None = None,
         on_audio_chunk: AudioChunkEmitter | None = None,
         on_audio_end: AudioEndEmitter | None = None,
@@ -327,46 +403,46 @@ class TurnService:
         sid = (session_id or "").strip()
         cid = (confirmation_id or "").strip()
         if not sid or not cid:
-            return TurnResult(
+            return _apply_usage(TurnResult(
                 reply="No pending confirmation to resume.",
                 session_id=sid or str(uuid.uuid4()),
-            )
+            ))
 
         # Outcome authority: checkpoint for this confirmation_id.
         snap = self._session.get_confirmation_checkpoint(sid, cid)
         claim = self._session.get_resume_claim(cid)
         if snap is None and claim is None:
-            return TurnResult(
+            return _apply_usage(TurnResult(
                 reply="No pending confirmation to resume.",
                 session_id=sid,
-            )
+            ))
 
         status = str((snap or {}).get("status") or "")
         if status == str(CheckpointStatus.COMPLETE):
-            return TurnResult(
+            return _apply_usage(TurnResult(
                 reply=str((snap or {}).get("reply") or ""),
                 session_id=sid,
                 confirmation_id=cid,
-            )
+            ))
         if status == str(CheckpointStatus.SUPERSEDED):
-            return TurnResult(
+            return _apply_usage(TurnResult(
                 reply="Confirmation was superseded by a newer turn.",
                 session_id=sid,
                 confirmation_id=cid,
-            )
+            ))
 
         loaded = self._session.resolve_awaiting_confirmation(sid, cid)
         if loaded is None:
             if claim is not None:
-                return TurnResult(
+                return _apply_usage(TurnResult(
                     reply="Confirmation resume already in progress.",
                     session_id=sid,
                     confirmation_id=cid,
-                )
-            return TurnResult(
+                ))
+            return _apply_usage(TurnResult(
                 reply="No pending confirmation to resume.",
                 session_id=sid,
-            )
+            ))
         base, pending = loaded
 
         dec = (decision or "").strip().lower()
@@ -400,11 +476,11 @@ class TurnService:
             if str((snap2 or {}).get("status") or "") == str(
                 CheckpointStatus.COMPLETE
             ):
-                return TurnResult(
+                return _apply_usage(TurnResult(
                     reply=str((snap2 or {}).get("reply") or ""),
                     session_id=sid,
                     confirmation_id=cid,
-                )
+                ))
             if claim is not None and claim.is_expired(ttl):
                 timeout_payload = ResumeClaim.timed_out_tool_payload()
                 timeout_msg = json.loads(timeout_payload).get("message") or ""
@@ -421,16 +497,18 @@ class TurnService:
                     on_status=on_status,
                     on_token=on_token,
                     on_token_clear=on_token_clear,
+                    on_usage=on_usage,
+                    on_checkpoint=on_checkpoint,
                     on_audio_start=on_audio_start,
                     on_audio_chunk=on_audio_chunk,
                     on_audio_end=on_audio_end,
                     on_audio_abort=on_audio_abort,
                 )
-            return TurnResult(
+            return _apply_usage(TurnResult(
                 reply="Confirmation resume already in progress.",
                 session_id=sid,
                 confirmation_id=cid,
-            )
+            ))
 
         if dec == "approve":
             try:
@@ -471,6 +549,8 @@ class TurnService:
             on_status=on_status,
             on_token=on_token,
             on_token_clear=on_token_clear,
+            on_usage=on_usage,
+            on_checkpoint=on_checkpoint,
             on_audio_start=on_audio_start,
             on_audio_chunk=on_audio_chunk,
             on_audio_end=on_audio_end,
@@ -492,6 +572,8 @@ class TurnService:
         on_status: StatusEmitter | None,
         on_token: TokenEmitter | None,
         on_token_clear: ClearEmitter | None,
+        on_usage: UsageEmitter | None,
+        on_checkpoint: CheckpointEmitter | None,
         on_audio_start: AudioStartEmitter | None,
         on_audio_chunk: AudioChunkEmitter | None,
         on_audio_end: AudioEndEmitter | None,
@@ -516,6 +598,10 @@ class TurnService:
         status_token = status_emitter.set(on_status)
         tok_token = token_emitter.set(on_token)
         clear_token = token_clear_emitter.set(on_token_clear)
+        usage_token = usage_emitter.set(on_usage)
+        meter_token = bind_turn_usage(TurnUsageMeter())
+        ckpt_token = checkpoint_emitter.set(on_checkpoint)
+        mid_token = bind_mid_turn_gate(self._bind_mid_turn_gate(sid))
         astart = audio_start_emitter.set(on_audio_start)
         achunk = audio_chunk_emitter.set(on_audio_chunk)
         aend = audio_end_emitter.set(on_audio_end)
@@ -581,7 +667,7 @@ class TurnService:
                     timeout_message=timeout_message,
                 )
                 if paused is not None:
-                    return paused
+                    return _apply_usage(paused)
 
                 self._session.commit_turn(
                     sid,
@@ -599,19 +685,23 @@ class TurnService:
                     reply=reply or "",
                     turn_out=turn_out,
                 )
-            return TurnResult(
+            return _apply_usage(TurnResult(
                 reply=reply or "",
                 session_id=sid,
                 confirmation_id=cid,
                 timed_out=timed_out,
                 timeout_message=timeout_message,
-            )
+            ))
         finally:
             tts_enabled.reset(speak_token)
             audio_abort_emitter.reset(aabort)
             audio_end_emitter.reset(aend)
             audio_chunk_emitter.reset(achunk)
             audio_start_emitter.reset(astart)
+            reset_mid_turn_gate(mid_token)
+            checkpoint_emitter.reset(ckpt_token)
+            reset_turn_usage(meter_token)
+            usage_emitter.reset(usage_token)
             token_clear_emitter.reset(clear_token)
             token_emitter.reset(tok_token)
             status_emitter.reset(status_token)
@@ -642,6 +732,8 @@ def handle_turn(
     on_status: StatusEmitter | None = None,
     on_token: TokenEmitter | None = None,
     on_token_clear: ClearEmitter | None = None,
+    on_usage: UsageEmitter | None = None,
+    on_checkpoint: CheckpointEmitter | None = None,
     on_audio_start: AudioStartEmitter | None = None,
     on_audio_chunk: AudioChunkEmitter | None = None,
     on_audio_end: AudioEndEmitter | None = None,
@@ -662,6 +754,8 @@ def handle_turn(
         on_status=on_status,
         on_token=on_token,
         on_token_clear=on_token_clear,
+        on_usage=on_usage,
+        on_checkpoint=on_checkpoint,
         on_audio_start=on_audio_start,
         on_audio_chunk=on_audio_chunk,
         on_audio_end=on_audio_end,

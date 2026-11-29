@@ -31,6 +31,8 @@ langgraph-checkpoint==2.1.2
 langgraph-prebuilt==0.1.8
 langgraph-sdk==0.1.74
 langsmith==0.3.45
+cryptography>=42
+mcp==1.12.4
 mem0ai==2.2.1
 numpy==2.4.6
 openai==1.109.1
@@ -81,3 +83,12 @@ zstandard==0.23.0
 
 [dev]
 mypy==2.4.0
+pytest>=7.4
+pytest-asyncio>=0.23
+behave>=1.2.6
+httpx>=0.27
+
+[livekit]
+livekit-agents[openai,silero]>=1.8.9
+livekit-api>=1.0
+openai<4,>=3.28

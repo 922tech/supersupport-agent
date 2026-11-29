@@ -30,8 +30,9 @@ class OpenRouterChatFactory:
             base_url=s.openrouter_base_url,
             temperature=temperature,
             http_client=http_client,
+            stream_usage=True,
             default_headers={
-                "HTTP-Referer": "http://localhost:5173",
+                "HTTP-Referer": "http://localhost:5173",  # TODO: drop this
                 "X-Title": "SuperSupport",
             },
         )
