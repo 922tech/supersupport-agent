@@ -1,8 +1,4 @@
-"""Langfuse tracing helpers for the harness (keys from env).
-
-One user turn -> one Langfuse trace. Graph plumbing (__start__, ChannelWrite, …)
-is filtered out so traces stay LLM/tool-centric (same idea as azm builder demo).
-"""
+"""Langfuse observability backend."""
 
 from __future__ import annotations
 
@@ -13,54 +9,24 @@ from contextlib import contextmanager
 from typing import Any, Iterator, Optional
 from uuid import UUID
 
+from harness.observability._noise import is_noisy_chain_name
+
 logger = logging.getLogger(__name__)
 
-# LangGraph / LangChain noise we do not want as Langfuse observations.
-_NOISY_CHAIN_NAMES = frozenset(
-    {
-        "__start__",
-        "__end__",
-        "ChannelWrite",
-        "ChannelRead",
-        "Branch",
-        "RunnableSequence",
-        "RunnableParallel",
-        "RunnableLambda",
-        "RunnableAssign",
-        "RunnablePassthrough",
-        "_route",
-        "LangGraph",
-    }
-)
 
-
-def langfuse_enabled() -> bool:
+def enabled() -> bool:
     return bool(
         os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY")
     )
 
 
-def _is_noisy_chain_name(name: str) -> bool:
-    n = (name or "").strip()
-    if not n:
-        return True
-    if n in _NOISY_CHAIN_NAMES:
-        return True
-    if n.startswith("Channel") or n.startswith("_"):
-        return True
-    # LangGraph internal write nodes often look like "agent:..." or "[...]"
-    if n.startswith("[") and n.endswith("]"):
-        return True
-    return False
-
-
-def make_langfuse_handler(
+def make_handler(
     *,
     update_trace: bool = False,
     trace_context: dict[str, str] | None = None,
 ):
     """Return a filtering LangChain CallbackHandler, or None if not configured."""
-    if not langfuse_enabled():
+    if not enabled():
         return None
     try:
         from langfuse.langchain import CallbackHandler
@@ -71,8 +37,8 @@ def make_langfuse_handler(
     class CleanLangfuseHandler(CallbackHandler):
         """Skip LangGraph plumbing spans; keep LLM, tools, and real node names.
 
-        Flushes Langfuse after each LLM/tool event (background thread) so the UI
-        updates mid-turn, and logs those events to the console.
+        Spans are recorded synchronously; OTEL batches export in the background.
+        We only force-flush once at turn end (see backend turn / set_output).
         """
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -84,10 +50,6 @@ def make_langfuse_handler(
             if detail:
                 msg = f"{msg} | {detail}"
             logger.info(msg)
-
-        def _flush_soon(self) -> None:
-            """Export queued spans without blocking the agent/tool thread."""
-            flush_langfuse_async()
 
         def on_chat_model_start(
             self,
@@ -116,7 +78,6 @@ def make_langfuse_handler(
                 metadata=metadata,
                 **kwargs,
             )
-            self._flush_soon()
             return out
 
         def on_chat_model_end(
@@ -155,7 +116,6 @@ def make_langfuse_handler(
                 parent_run_id=parent_run_id,
                 **kwargs,
             )
-            self._flush_soon()
             return out
 
         def on_llm_start(
@@ -180,7 +140,6 @@ def make_langfuse_handler(
                 metadata=metadata,
                 **kwargs,
             )
-            self._flush_soon()
             return out
 
         def on_llm_end(
@@ -198,7 +157,6 @@ def make_langfuse_handler(
                 parent_run_id=parent_run_id,
                 **kwargs,
             )
-            self._flush_soon()
             return out
 
         def on_tool_start(
@@ -226,7 +184,6 @@ def make_langfuse_handler(
                 inputs=inputs,
                 **kwargs,
             )
-            self._flush_soon()
             return out
 
         def on_tool_end(
@@ -249,7 +206,6 @@ def make_langfuse_handler(
                 parent_run_id=parent_run_id,
                 **kwargs,
             )
-            self._flush_soon()
             return out
 
         def on_tool_error(
@@ -267,7 +223,6 @@ def make_langfuse_handler(
                 parent_run_id=parent_run_id,
                 **kwargs,
             )
-            self._flush_soon()
             return out
 
         def on_chain_start(
@@ -282,7 +237,7 @@ def make_langfuse_handler(
             **kwargs: Any,
         ) -> Any:
             name = self.get_langchain_run_name(serialized, **kwargs)
-            if _is_noisy_chain_name(name):
+            if is_noisy_chain_name(name):
                 # Children attach to the same parent observation (no new span).
                 self._child_to_parent_run_id_map[run_id] = parent_run_id
                 parent_obs = self._get_parent_observation(parent_run_id)
@@ -356,7 +311,7 @@ def make_langfuse_handler(
 
 
 @contextmanager
-def langfuse_turn(
+def turn(
     *,
     session_id: str,
     user_text: str,
@@ -368,7 +323,7 @@ def langfuse_turn(
     Yields a LangGraph/LangChain ``config`` dict. Nested LLM/tool calls must
     forward this config so they share the same trace.
     """
-    if not langfuse_enabled():
+    if not enabled():
         yield {}
         return
 
@@ -391,7 +346,7 @@ def langfuse_turn(
         input=turn_input,
         metadata={"session_id": session_id},
     ) as root:
-        handler = make_langfuse_handler(
+        handler = make_handler(
             update_trace=False,
             trace_context={
                 "trace_id": trace_id,
@@ -431,13 +386,13 @@ def langfuse_turn(
                         pass
                     raise
         finally:
-            # Mid-turn events already flush async; kick one more for turn finalize.
-            flush_langfuse_async()
+            # Single force-flush after the turn (spans recorded sync above).
+            flush_async()
 
 
-def record_turn_context(ctx: dict[str, Any]) -> None:
+def record_context(ctx: dict[str, Any]) -> None:
     """Attach ContextManager modules to the current Langfuse turn (not graph input)."""
-    if not langfuse_enabled() or not ctx:
+    if not enabled() or not ctx:
         return
     try:
         from langfuse import get_client
@@ -472,14 +427,91 @@ def record_turn_context(ctx: dict[str, Any]) -> None:
                     "has_ltm": bool((ctx.get("ltm") or "").strip()),
                 }
             )
-        flush_langfuse_async()
+        # Flush deferred to turn end — avoid mid-turn OTLP force_flush.
     except Exception as exc:  # noqa: BLE001
         logger.warning("Langfuse record_turn_context failed: %s", exc)
 
 
-def set_turn_output(config: dict[str, Any], *, reply: str) -> None:
+@contextmanager
+def context_summary(
+    *,
+    session_id: str,
+    user_id: str | None = None,
+    tags: list[str] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Dedicated Langfuse trace/config for context compression LLM calls."""
+    if not enabled():
+        yield {}
+        return
+
+    try:
+        from langfuse import Langfuse, get_client, propagate_attributes
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Langfuse client unavailable for context summary: %s", exc)
+        yield {}
+        return
+
+    client = get_client()
+    tags = tags or ["harness", "context", "compression"]
+    sid = (session_id or "").strip()
+    trace_id = Langfuse.create_trace_id()
+    payload = {
+        "session_id": sid,
+        "phase": "context_summary",
+    }
+
+    with client.start_as_current_observation(
+        as_type="agent",
+        name="supersupport-context-summary",
+        trace_context={"trace_id": trace_id},
+        input=payload,
+        metadata={"session_id": sid, "phase": "context_summary"},
+    ) as root:
+        handler = make_handler(
+            update_trace=False,
+            trace_context={
+                "trace_id": trace_id,
+                "parent_span_id": root.id,
+            },
+        )
+        config: dict[str, Any] = {
+            "callbacks": [handler] if handler is not None else [],
+            "run_name": "context-summary",
+            "metadata": {
+                "langfuse_session_id": sid,
+                "langfuse_user_id": user_id or "",
+                "langfuse_tags": tags,
+                "phase": "context_summary",
+            },
+        }
+
+        try:
+            with propagate_attributes(
+                trace_name="supersupport-context-summary",
+                session_id=sid,
+                user_id=user_id,
+                tags=tags,
+                metadata={"session_id": sid, "phase": "context_summary"},
+            ):
+                try:
+                    root.set_trace_io(input=payload)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Langfuse set_trace_io failed (context summary): %s", exc)
+                yield config
+        except Exception as exc:
+            try:
+                root.update(output={"error": str(exc)}, level="ERROR")
+                root.set_trace_io(output={"error": str(exc)})
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        finally:
+            flush_async()
+
+
+def set_output(config: dict[str, Any], *, reply: str) -> None:
     """Best-effort: attach final reply onto the current Langfuse trace."""
-    if not langfuse_enabled() or not config:
+    if not enabled() or not config:
         return
     try:
         from langfuse import get_client
@@ -497,12 +529,11 @@ def set_turn_output(config: dict[str, Any], *, reply: str) -> None:
             pass
     except Exception as exc:  # noqa: BLE001
         logger.warning("Langfuse set_turn_output failed: %s", exc)
-    else:
-        flush_langfuse_async()
+    # Flush happens in turn finally — avoid a second force_flush.
 
 
-def flush_langfuse() -> None:
-    if not langfuse_enabled():
+def flush() -> None:
+    if not enabled():
         return
     try:
         from langfuse import get_client
@@ -512,9 +543,9 @@ def flush_langfuse() -> None:
         logger.warning("Langfuse flush failed: %s", exc)
 
 
-def flush_langfuse_async() -> None:
-    """Fire-and-forget flush so Langfuse UI updates during the turn."""
-    if not langfuse_enabled():
+def flush_async() -> None:
+    """Fire-and-forget flush; call only at turn/summary end, not mid-callbacks."""
+    if not enabled():
         return
 
     def _run() -> None:
@@ -528,22 +559,3 @@ def flush_langfuse_async() -> None:
     threading.Thread(target=_run, name="langfuse-flush", daemon=True).start()
 
 
-def langfuse_invoke_config(
-    *,
-    session_id: str,
-    user_text: str,
-    tags: list[str] | None = None,
-) -> dict[str, Any]:
-    """Deprecated: prefer langfuse_turn so multiple invokes share one trace."""
-    handler = make_langfuse_handler(update_trace=False)
-    if handler is None:
-        return {}
-    return {
-        "callbacks": [handler],
-        "metadata": {
-            "langfuse_session_id": session_id,
-            "langfuse_tags": tags or ["harness", "turn"],
-            "user_text_preview": (user_text or "")[:200],
-        },
-        "run_name": "supersupport-turn",
-    }

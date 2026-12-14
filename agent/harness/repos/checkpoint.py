@@ -211,7 +211,12 @@ class OpenSearchCheckpointRepository(CheckpointRepository):
 
 
 class ResumeClaimRepository(ABC):
-    """Create-only resume claims (doc id = confirmation_id)."""
+    """Create-only resume claims (doc id = confirmation_id).
+
+    Also stores turn idempotency claims in the same index under ids
+    ``turn:{session_id}:{idempotency_key}`` via ``try_create_doc`` / ``get_doc`` /
+    ``put_doc``.
+    """
 
     @abstractmethod
     def ensure_ready(self) -> None: ...
@@ -225,6 +230,20 @@ class ResumeClaimRepository(ABC):
     def get(self, confirmation_id: str) -> Any | None:
         """Return ResumeClaim or None."""
         ...
+
+    def try_create_doc(self, doc_id: str, body: dict[str, Any]) -> bool:
+        """Create-only generic claim doc. True if created; False on conflict."""
+        raise NotImplementedError
+
+    def get_doc(self, doc_id: str) -> dict[str, Any] | None:
+        """Return raw claim source or None."""
+        raise NotImplementedError
+
+    def put_doc(
+        self, doc_id: str, body: dict[str, Any], *, refresh: bool = False
+    ) -> None:
+        """Upsert generic claim doc (used to complete / refresh expired claims)."""
+        raise NotImplementedError
 
 
 class OpenSearchResumeClaimRepository(ResumeClaimRepository):
@@ -271,6 +290,12 @@ class OpenSearchResumeClaimRepository(ResumeClaimRepository):
                     "confirmation_id": {"type": "keyword"},
                     "session_id": {"type": "keyword"},
                     "created_at": {"type": "date"},
+                    "kind": {"type": "keyword"},
+                    "idempotency_key": {"type": "keyword"},
+                    "request_hash": {"type": "keyword"},
+                    "status": {"type": "keyword"},
+                    "updated_at": {"type": "date"},
+                    "response": {"type": "object", "enabled": False},
                 }
             },
         }
@@ -310,3 +335,50 @@ class OpenSearchResumeClaimRepository(ResumeClaimRepository):
         except NotFoundError:
             return None
         return ResumeClaim.from_dict(res.get("_source") or {})
+
+    def try_create_doc(self, doc_id: str, body: dict[str, Any]) -> bool:
+        from opensearchpy.exceptions import ConflictError
+
+        self.ensure_ready()
+        did = (doc_id or "").strip()
+        if not did:
+            raise ValueError("doc_id required")
+        try:
+            self._client.index(
+                index=self.index,
+                id=did,
+                body=dict(body or {}),
+                op_type="create",
+                refresh=True,
+            )
+            return True
+        except ConflictError:
+            return False
+
+    def get_doc(self, doc_id: str) -> dict[str, Any] | None:
+        from opensearchpy.exceptions import NotFoundError
+
+        self.ensure_ready()
+        did = (doc_id or "").strip()
+        if not did:
+            return None
+        try:
+            res = self._client.get(index=self.index, id=did)
+        except NotFoundError:
+            return None
+        src = res.get("_source") or {}
+        return dict(src) if isinstance(src, dict) else None
+
+    def put_doc(
+        self, doc_id: str, body: dict[str, Any], *, refresh: bool = False
+    ) -> None:
+        self.ensure_ready()
+        did = (doc_id or "").strip()
+        if not did:
+            raise ValueError("doc_id required")
+        self._client.index(
+            index=self.index,
+            id=did,
+            body=dict(body or {}),
+            refresh=bool(refresh),
+        )

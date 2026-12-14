@@ -26,6 +26,7 @@ def _create_session(
     context,
     *,
     middle_n: int,
+    context_window_budget: int | None = None,
     user_id: str,
     suffix: str = "",
     with_mcp: bool = False,
@@ -41,6 +42,11 @@ def _create_session(
         "compress_prompt": "",
         "compress": {},
         "middle_n": middle_n,
+        "context_window_budget": (
+            int(context_window_budget)
+            if context_window_budget is not None
+            else int(getattr(context.e2e, "context_window_budget", 200))
+        ),
         "session_id": sid,
     }
     body = api.create_session(payload)

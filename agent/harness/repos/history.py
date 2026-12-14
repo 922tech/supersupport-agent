@@ -283,8 +283,8 @@ class OpenSearchHistoryRepository(HistoryRepository):
             ]
             visible = [m for m in all_msgs if self._is_visible(m)]
             if latest:
-                # Newest page, then chronological.
-                page = visible[:size]
+                # Newest-first window (offset skips already-loaded newest), then chronological.
+                page = visible[frm : frm + size]
                 page.reverse()
                 return page, len(visible)
             return visible[frm : frm + size], len(visible)
@@ -293,7 +293,7 @@ class OpenSearchHistoryRepository(HistoryRepository):
             res = self._client.search(
                 index=self.index,
                 body={
-                    "from": 0,
+                    "from": frm,
                     "size": size,
                     "track_total_hits": True,
                     "query": {"term": {"session_id": session_id}},

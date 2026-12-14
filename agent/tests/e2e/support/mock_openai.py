@@ -176,6 +176,17 @@ def _decide(payload: dict[str, Any]) -> dict[str, Any]:
     return {"type": "text", "content": f"ok turn {n}"}
 
 
+def _mock_usage(*, prompt_tokens: int = 12, completion_tokens: int = 7) -> dict[str, Any]:
+    """OpenRouter-ish usage payload (tokens + cost) for final-frame e2e checks."""
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "cost": 0.0015,
+        "cost_details": {"total_cost": 0.0015},
+    }
+
+
 def _completion_json(content: str) -> dict[str, Any]:
     return {
         "id": "mock-chat",
@@ -187,6 +198,7 @@ def _completion_json(content: str) -> dict[str, Any]:
                 "finish_reason": "stop",
             }
         ],
+        "usage": _mock_usage(),
     }
 
 
@@ -233,6 +245,18 @@ def _sse_text(content: str) -> bytes:
                 "choices": [
                     {"index": 0, "delta": {}, "finish_reason": "stop"}
                 ],
+            }
+        )
+    )
+    # OpenAI include_usage-style trailing chunk (empty choices + usage).
+    lines.append(
+        "data: "
+        + json.dumps(
+            {
+                "id": "mock-chat",
+                "object": "chat.completion.chunk",
+                "choices": [],
+                "usage": _mock_usage(completion_tokens=max(1, len(content.split()))),
             }
         )
     )

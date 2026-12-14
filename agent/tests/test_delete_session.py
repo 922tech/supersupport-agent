@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from harness.session import HarnessSession
 from harness.turn import TurnService
-from harness.repos.ledger import InMemorySessionLedgerRepository, LocalFileStore
+from harness.repos.ledger import InMemorySessionLedgerRepository
 from tests.fakes import (
     InMemoryCheckpointRepository,
     InMemoryHistoryRepository,
@@ -17,9 +17,7 @@ from tests.fake_graph import FakeSupportAgentGraph
 
 
 def _session(tmp_path=None) -> HarnessSession:
-    from pathlib import Path
-    root = Path(tmp_path) if tmp_path is not None else Path("/tmp/ss-files-test")
-    root = root / "files"
+    _ = tmp_path
     return HarnessSession(
         history=InMemoryHistoryRepository(),
         memory=InMemorySessionMemory(),
@@ -27,7 +25,6 @@ def _session(tmp_path=None) -> HarnessSession:
         checkpoint=InMemoryCheckpointRepository(),
         session_configs=InMemorySessionConfigRepository(),
         ledger=InMemorySessionLedgerRepository(),
-        file_store=LocalFileStore(root),
     )
 
 

@@ -38,8 +38,12 @@ class SessionConfigRepository(ABC):
         compress_prompt: str = "",
         compress: Any = None,
         middle_n: int = 0,
+        context_window_budget: int = 0,
         mid_turn_checkpoint_every_n: int = 3,
         mid_turn_checkpoint_min_interval_s: float = 60.0,
+        bridges=None,
+        hooks_enabled: bool = True,
+        max_turns: int = 0,
         overwrite: bool = False,
     ) -> SessionConfig: ...
 
@@ -89,6 +93,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
                             "compress_prompt": {"type": "text"},
                             "compress": {"type": "object", "enabled": True},
                             "middle_n": {"type": "integer"},
+                            "context_window_budget": {"type": "integer"},
                             "mid_turn_checkpoint_every_n": {"type": "integer"},
                             "mid_turn_checkpoint_min_interval_s": {"type": "float"},
                         }
@@ -115,6 +120,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
                     "compress_prompt": {"type": "text"},
                     "compress": {"type": "object", "enabled": True},
                     "middle_n": {"type": "integer"},
+                    "context_window_budget": {"type": "integer"},
                     "mid_turn_checkpoint_every_n": {"type": "integer"},
                     "mid_turn_checkpoint_min_interval_s": {"type": "float"},
                     "revision": {"type": "integer"},
@@ -168,8 +174,12 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
         compress_prompt: str = "",
         compress: Any = None,
         middle_n: int = 0,
+        context_window_budget: int = 0,
         mid_turn_checkpoint_every_n: int = 3,
         mid_turn_checkpoint_min_interval_s: float = 60.0,
+        bridges=None,
+        hooks_enabled: bool = True,
+        max_turns: int = 0,
         overwrite: bool = False,
     ) -> SessionConfig:
         from harness.compress_templates import (
@@ -200,6 +210,12 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
         if mid < 0:
             raise ValueError("middle_n must be >= 0")
         try:
+            cwb = int(context_window_budget or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("context_window_budget must be an integer") from exc
+        if cwb < 0:
+            raise ValueError("context_window_budget must be >= 0")
+        try:
             every_n = int(mid_turn_checkpoint_every_n)
         except (TypeError, ValueError) as exc:
             raise ValueError(
@@ -222,6 +238,16 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
                 compress if isinstance(compress, dict) else {}
             )
         validate_compress_templates(templates)
+        from harness.bridge import BridgesConfig
+
+        _bridges = BridgesConfig.from_mapping(bridges)
+        try:
+            _max_turns = int(max_turns or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("max_turns must be an integer") from exc
+        if _max_turns < 0:
+            raise ValueError("max_turns must be >= 0")
+        _hooks_enabled = bool(hooks_enabled)
         existing = self._latest_source(sid)
         if existing is not None and not overwrite:
             raise SessionExistsError(f"session already exists: {sid}")
@@ -236,8 +262,12 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
             compress_prompt=(compress_prompt or "").strip(),
             compress=templates,
             middle_n=mid,
+            context_window_budget=cwb,
             mid_turn_checkpoint_every_n=every_n,
             mid_turn_checkpoint_min_interval_s=min_interval,
+            bridges=_bridges,
+            hooks_enabled=_hooks_enabled,
+            max_turns=_max_turns,
         )
         config_id = str(uuid.uuid4())
         doc = {

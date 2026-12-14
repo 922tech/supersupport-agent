@@ -87,15 +87,24 @@ class Settings:
     judge_max_rounds: int = 2
     budget_total: int = 8900
     start_n: int = 2
+    # Deprecated: middle live window is token-budgeted via context_window_budget.
     middle_n: int = 4
     tail_n: int = 6
+    # Live middle turn-groups packed newest-first up to this many tokens.
+    context_window_budget: int = 1500
     io_workers: int = 4
     approval_mode: ApprovalMode = ApprovalMode.CONFIRM
     harness_api_key: str = ""
+    # External canvas-as-agent (AzmAgentClient /agents/chat/completions)
+    azm_agent_base_url: str = ""
+    azm_agent_api_key: str = ""
+    azm_agent_api_version: str = "v1"
     mcp_servers: dict[str, str] = field(default_factory=dict)
     mcp_headers: dict[str, str] = field(default_factory=dict)
     # Dir of X25519 private PEMs named {alias}.pem (sealed-box credentials).
     mcp_keys_dir: Path = field(default_factory=lambda: Path(""))
+    # Harness-owned F0 guardrails / tool instructions (first SystemMessage).
+    harness_system_prompt: str = ""
 
     @staticmethod
     def _parse_str_dict(raw: str, *, env_name: str) -> dict[str, str]:
@@ -195,6 +204,9 @@ class Settings:
                 else ApprovalMode.CONFIRM
             ),
             harness_api_key=(os.getenv("HARNESS_API_KEY") or "").strip(),
+            azm_agent_base_url=(os.getenv("AZM_AGENT_BASE_URL") or "").strip(),
+            azm_agent_api_key=(os.getenv("AZM_AGENT_API_KEY") or "").strip(),
+            azm_agent_api_version=(os.getenv("AZM_AGENT_API_VERSION") or "v1").strip() or "v1",
             mcp_servers=cls._parse_str_dict(
                 os.getenv("MCP_SERVERS_JSON", ""), env_name="MCP_SERVERS_JSON"
             ),
@@ -206,6 +218,10 @@ class Settings:
                 or os.getenv("MCP_RSA_KEYS_DIR")  # back-compat alias
                 or str(root / "data" / "mcp_keys")
             ),
+            harness_system_prompt=(
+                os.getenv("HARNESS_SYSTEM_PROMPT")
+                or ""
+            ).strip(),
         )
 
 

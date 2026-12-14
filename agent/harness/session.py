@@ -15,7 +15,6 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMe
 from harness.checkpoint_worker import CheckpointJob, CheckpointPersistWorker
 from harness.clients import (
     get_checkpoint_repo,
-    get_file_store,
     get_history_repo,
     get_ledger_repo,
     get_ltm_repo,
@@ -23,6 +22,7 @@ from harness.clients import (
     get_resume_claim_repo,
     get_session_config_repo,
 )
+from harness.bridge import BridgesConfig
 from harness.config import MAX_VISIBLE_MESSAGES, get_settings
 from harness.enums import MCP_TOOLS_ALL, ApprovalMode, CheckpointStatus
 from harness.state import (
@@ -39,13 +39,7 @@ from harness.repos.checkpoint import CheckpointRepository, ResumeClaimRepository
 from harness.repos.history import HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
-from harness.repos.ledger import (
-    FileMeta,
-    LocalFileStore,
-    SessionLedgerRepository,
-    build_file_meta,
-    new_file_id,
-)
+from harness.repos.ledger import SessionLedgerRepository
 
 logger = logging.getLogger(__name__)
 
@@ -98,11 +92,19 @@ class SessionConfig:
     compress_prompt: str = ""
     # Optional summarizer / F4 templates (empty field → prompts.py default).
     compress: CompressTemplates = field(default_factory=CompressTemplates)
-    # Middle-window size before compression; 0 → server Settings.middle_n.
+    # Deprecated (ignored for folding); kept for API/OpenSearch roundtrip.
     middle_n: int = 0
+    # Live middle token budget; 0 → server Settings.context_window_budget.
+    context_window_budget: int = 0
     # Mid-turn running checkpoints during long ReAct loops.
     mid_turn_checkpoint_every_n: int = 3
     mid_turn_checkpoint_min_interval_s: float = 60.0
+    # External reasoning (canvas) bindings; default inactive.
+    bridges: BridgesConfig = field(default_factory=BridgesConfig)
+    # Default for turns; turn payload may override / switch off.
+    hooks_enabled: bool = True
+    # ReAct max steps default for turns; 0 → server DEFAULT_MAX_TURNS.
+    max_turns: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -117,10 +119,18 @@ class SessionConfig:
             if isinstance(self.compress, CompressTemplates)
             else CompressTemplates.from_dict(self.compress).to_dict(),
             "middle_n": int(self.middle_n or 0),
+            "context_window_budget": int(self.context_window_budget or 0),
             "mid_turn_checkpoint_every_n": int(self.mid_turn_checkpoint_every_n),
             "mid_turn_checkpoint_min_interval_s": float(
                 self.mid_turn_checkpoint_min_interval_s
             ),
+            "bridges": (
+                self.bridges.to_dict()
+                if isinstance(self.bridges, BridgesConfig)
+                else BridgesConfig.from_mapping(self.bridges).to_dict()
+            ),
+            "hooks_enabled": bool(self.hooks_enabled),
+            "max_turns": int(self.max_turns or 0),
         }
 
     @classmethod
@@ -149,6 +159,11 @@ class SessionConfig:
             middle_n = 0
         middle_n = max(0, middle_n)
         try:
+            context_window_budget = int(data.get("context_window_budget") or 0)
+        except (TypeError, ValueError):
+            context_window_budget = 0
+        context_window_budget = max(0, context_window_budget)
+        try:
             every_n = int(data.get("mid_turn_checkpoint_every_n", 3))
         except (TypeError, ValueError):
             every_n = 3
@@ -160,6 +175,18 @@ class SessionConfig:
         except (TypeError, ValueError):
             min_interval = 60.0
         min_interval = max(0.0, min_interval)
+        try:
+            max_turns_sess = int(data.get("max_turns") or 0)
+        except (TypeError, ValueError):
+            max_turns_sess = 0
+        max_turns_sess = max(0, max_turns_sess)
+        hooks_raw = data.get("hooks_enabled", True)
+        if isinstance(hooks_raw, str):
+            hooks_enabled = hooks_raw.strip().lower() not in (
+                "0", "false", "no", "off"
+            )
+        else:
+            hooks_enabled = bool(hooks_raw)
         return cls(
             session_id=sid,
             system_prompt=str(data.get("system_prompt") or ""),
@@ -174,8 +201,12 @@ class SessionConfig:
                 data.get("compress") if isinstance(data.get("compress"), Mapping) else {}
             ),
             middle_n=middle_n,
+            context_window_budget=context_window_budget,
             mid_turn_checkpoint_every_n=every_n,
             mid_turn_checkpoint_min_interval_s=min_interval,
+            bridges=BridgesConfig.from_mapping(data.get("bridges")),
+            hooks_enabled=hooks_enabled,
+            max_turns=max_turns_sess,
         )
 
 
@@ -195,7 +226,6 @@ class HarnessSession:
         checkpoint_worker: CheckpointPersistWorker | None = None,
         session_configs: Any | None = None,
         ledger: SessionLedgerRepository | None = None,
-        file_store: LocalFileStore | None = None,
         system_prompt: str | None = None,
     ) -> None:
         self.history = history or get_history_repo()
@@ -205,7 +235,6 @@ class HarnessSession:
         self.resume_claims = resume_claims or get_resume_claim_repo()
         self.session_configs = session_configs or get_session_config_repo()
         self.ledger = ledger or get_ledger_repo()
-        self.file_store = file_store or get_file_store()
         self.history_worker = history_worker or HistoryPersistWorker(self.history)
         self.ltm_worker = ltm_worker or LtmUpdateWorker(self.ltm)
         self.checkpoint_worker = checkpoint_worker or CheckpointPersistWorker(
@@ -240,12 +269,17 @@ class HarnessSession:
         limit: int = 500,
         offset: int = 0,
         visible_only: bool = False,
+        latest: bool = False,
     ) -> tuple[list, int]:
         sid = (session_id or "").strip()
         if not sid:
             return [], 0
         return self.history.list_session(
-            sid, limit=limit, offset=offset, visible_only=visible_only
+            sid,
+            limit=limit,
+            offset=offset,
+            visible_only=visible_only,
+            latest=latest,
         )
 
     def search_history(
@@ -328,11 +362,12 @@ class HarnessSession:
         reply: str | None = None,
         turn_out: dict[str, Any] | None = None,
         interrupted: bool = False,
-    ) -> None:
-        """Outbox history (+ checkpoint when turn_out set) + LTM for a finished turn."""
+        extra_history_rows: list[HistoryRow] | None = None,
+    ) -> str:
+        """Persist history sync (+ async checkpoint/LTM). Return assistant turn_id."""
         sid = (session_id or "").strip()
         if not sid:
-            return
+            return ""
         user_text = (user_text or "").strip()
         assistant_text = (assistant_text or "").strip()
         reply_text = (reply if reply is not None else assistant_text) or ""
@@ -346,9 +381,31 @@ class HarnessSession:
                 assistant_text,
                 interrupted=interrupted,
             )
+        if extra_history_rows:
+            rows = list(rows) + list(extra_history_rows)
 
+        turn_id = ""
         if rows:
-            self.history_worker.enqueue(HistoryJob(session_id=sid, rows=rows, user_id=user_id or ""))
+            # Sync at response finish so final frame can include turn_id while
+            # the client is already reading streamed tokens. Fall back to async
+            # enqueue if the write fails so the turn response still completes.
+            job = HistoryJob(session_id=sid, rows=rows, user_id=user_id or "")
+            try:
+                saved = self.history_worker.persist_sync(job, refresh=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "History sync failed session=%s; falling back to async: %s",
+                    sid,
+                    exc,
+                )
+                self.history_worker.enqueue(job)
+                saved = []
+            for msg in reversed(saved):
+                if msg.role == "assistant":
+                    turn_id = msg.turn_id
+                    break
+            if not turn_id and saved:
+                turn_id = saved[-1].turn_id
 
         if turn_out is not None:
             snap = self.checkpoint_snapshot(
@@ -375,6 +432,7 @@ class HarnessSession:
                     ],
                     interrupted=interrupted,
                 )
+        return turn_id
 
     def checkpoint_snapshot(
         self,
@@ -436,13 +494,17 @@ class HarnessSession:
             if isinstance(m, HumanMessage):
                 continue
             if isinstance(m, ToolMessage):
+                from harness.tool_call_ids import normalize_tool_call_id
+
                 content = m.content if isinstance(m.content, str) else str(m.content)
                 rows.append(
                     HistoryRow(
                         role="tool",
                         content=content,
                         tool_name=getattr(m, "name", "") or "",
-                        tool_call_id=getattr(m, "tool_call_id", "") or "",
+                        tool_call_id=normalize_tool_call_id(
+                            getattr(m, "tool_call_id", "") or ""
+                        ),
                     )
                 )
                 continue
@@ -452,6 +514,8 @@ class HarnessSession:
                     m.content if isinstance(m.content, str) else str(m.content or "")
                 )
                 if tool_calls:
+                    from harness.tool_call_ids import normalize_tool_calls
+
                     serializable = []
                     for tc in tool_calls:
                         if isinstance(tc, dict):
@@ -466,6 +530,7 @@ class HarnessSession:
                                     or "tool_call",
                                 }
                             )
+                    serializable = normalize_tool_calls(serializable)
                     rows.append(
                         HistoryRow(
                             role="assistant",
@@ -508,8 +573,12 @@ class HarnessSession:
             serializable: list[dict[str, Any]] = []
             normalized: list[dict[str, Any]] = []
             for tr in trail:
+                from harness.tool_call_ids import normalize_tool_call_id
+
                 name = str(tr.get("name") or "")
-                call_id = str(tr.get("call_id") or "").strip() or str(uuid.uuid4())
+                call_id = normalize_tool_call_id(
+                    str(tr.get("call_id") or "").strip()
+                ) or str(uuid.uuid4())
                 args = tr.get("arguments")
                 if isinstance(args, str):
                     try:
@@ -738,6 +807,70 @@ class HarnessSession:
             return raw
         return ResumeClaim.from_dict(raw if isinstance(raw, dict) else None)
 
+    def try_begin_turn_claim(self, claim: Any) -> bool:
+        """Create-only turn idempotency claim. True if this caller owns the turn."""
+        from harness.idempotency import TurnIdempotencyClaim, turn_claim_id
+
+        if not isinstance(claim, TurnIdempotencyClaim):
+            claim = TurnIdempotencyClaim.from_dict(claim)  # type: ignore[arg-type]
+        if claim is None:
+            raise ValueError("turn claim required")
+        doc_id = turn_claim_id(claim.session_id, claim.idempotency_key)
+        return bool(self.resume_claims.try_create_doc(doc_id, claim.to_dict()))
+
+    def get_turn_claim(self, session_id: str, key: str) -> Any | None:
+        from harness.idempotency import TurnIdempotencyClaim, turn_claim_id
+
+        doc_id = turn_claim_id(session_id, key)
+        raw = self.resume_claims.get_doc(doc_id)
+        return TurnIdempotencyClaim.from_dict(raw)
+
+    def complete_turn_claim(
+        self,
+        session_id: str,
+        key: str,
+        *,
+        request_hash: str,
+        response: dict[str, Any],
+        existing: Any | None = None,
+    ) -> None:
+        from datetime import datetime, timezone
+
+        from harness.idempotency import TurnIdempotencyClaim, turn_claim_id
+
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        base = existing
+        if base is None:
+            base = self.get_turn_claim(session_id, key)
+        if isinstance(base, TurnIdempotencyClaim):
+            claim = base
+        else:
+            claim = TurnIdempotencyClaim.begin(
+                session_id=session_id, key=key, request_hash=request_hash
+            )
+        claim.status = "complete"
+        claim.request_hash = (request_hash or claim.request_hash or "").strip()
+        claim.updated_at = now
+        claim.response = dict(response or {})
+        if not claim.created_at:
+            claim.created_at = now
+        doc_id = turn_claim_id(session_id, key)
+        self.resume_claims.put_doc(doc_id, claim.to_dict(), refresh=False)
+
+    def refresh_turn_claim_in_flight(
+        self, session_id: str, key: str, *, request_hash: str
+    ) -> Any:
+        """Overwrite an expired in_flight claim so a retry may re-run."""
+        from harness.idempotency import TurnIdempotencyClaim, turn_claim_id
+
+        claim = TurnIdempotencyClaim.begin(
+            session_id=session_id, key=key, request_hash=request_hash
+        )
+        doc_id = turn_claim_id(session_id, key)
+        self.resume_claims.put_doc(doc_id, claim.to_dict(), refresh=True)
+        return claim
+
+
     def resolve_confirmation_checkpoint(
         self,
         session_id: str,
@@ -820,8 +953,12 @@ class HarnessSession:
         compress_prompt: str = "",
         compress: CompressTemplates | Mapping[str, Any] | None = None,
         middle_n: int = 0,
+        context_window_budget: int = 0,
         mid_turn_checkpoint_every_n: int = 3,
         mid_turn_checkpoint_min_interval_s: float = 60.0,
+        bridges: BridgesConfig | Mapping[str, Any] | None = None,
+        hooks_enabled: bool = True,
+        max_turns: int = 0,
         overwrite: bool = False,
     ) -> SessionConfig:
         """Bootstrap a session: F0 system_prompt + MCP server name→URL map."""
@@ -835,37 +972,16 @@ class HarnessSession:
             compress_prompt=compress_prompt,
             compress=compress,
             middle_n=middle_n,
+            context_window_budget=context_window_budget,
             mid_turn_checkpoint_every_n=mid_turn_checkpoint_every_n,
             mid_turn_checkpoint_min_interval_s=mid_turn_checkpoint_min_interval_s,
+            bridges=bridges,
+            hooks_enabled=hooks_enabled,
+            max_turns=max_turns,
             overwrite=overwrite,
         )
 
-    def register_file(
-        self,
-        session_id: str,
-        *,
-        name: str,
-        mime: str,
-        data: bytes,
-    ) -> tuple[str, FileMeta]:
-        """Store file bytes and register pointer under ledger ``files``."""
-        sid = normalize_session_id(session_id)
-        if data is None:
-            raise ValueError("data required")
-        if not isinstance(data, (bytes, bytearray)):
-            raise ValueError("data must be bytes")
-        raw = bytes(data)
-        if len(raw) == 0:
-            raise ValueError("empty file")
-        fid = new_file_id()
-        self.file_store.put(sid, fid, raw)
-        meta = build_file_meta(name=name, mime=mime, size=len(raw))
-        try:
-            self.ledger.upsert_file(sid, fid, meta)
-        except Exception:
-            self.file_store.delete(sid, fid)
-            raise
-        return fid, meta
+
 
     def list_files(
         self, session_id: str, *, include_pending_delete: bool = False
@@ -881,18 +997,10 @@ class HarnessSession:
             out.append(item)
         return out
 
-    def read_file(self, session_id: str, file_id: str) -> tuple[FileMeta, bytes]:
-        sid = normalize_session_id(session_id)
-        doc = self.ledger.get(sid)
-        meta = doc.files.get((file_id or "").strip())
-        if meta is None:
-            raise FileNotFoundError("file not found")
-        if meta.status != "active":
-            raise FileNotFoundError("file not available")
-        data = self.file_store.get(sid, file_id)
-        return meta, data
+
 
     def delete_file(self, session_id: str, file_id: str, *, soft: bool = True) -> bool:
+        """Drop or soft-delete ledger file metadata only (no blob store)."""
         sid = normalize_session_id(session_id)
         fid = (file_id or "").strip()
         doc = self.ledger.get(sid)
@@ -902,15 +1010,13 @@ class HarnessSession:
             self.ledger.set_file_status(sid, fid, "pending_delete")
             return True
         self.ledger.remove_file(sid, fid)
-        self.file_store.delete(sid, fid)
         return True
 
     def delete_session(self, session_id: str) -> dict[str, int]:
         """Remove session-scoped OpenSearch data: history, config, checkpoints.
 
-        Also purges session file blobs. Does not delete cross-session USER.md /
-        AGENT.md or mem0 LTM. Ledger precision entries are left in place; file
-        pointers are cleared.
+        Does not delete cross-session USER.md / AGENT.md or mem0 LTM.
+        Ledger precision entries are left in place; file metadata stubs are cleared.
         """
         # TODO: make this soft delete & enqueue job for it
         sid = normalize_session_id(session_id)
@@ -919,12 +1025,13 @@ class HarnessSession:
         history_deleted = int(self.history.delete_session(sid) or 0)
         config_deleted = int(self.session_configs.delete(sid) or 0)
         checkpoint_deleted = int(self.checkpoint.delete_session(sid) or 0)
-        files_deleted = int(self.file_store.delete_session(sid) or 0)
-        # drop file pointers; keep precision entries
+        files_deleted = 0
+        # drop file metadata stubs; keep precision entries
         try:
             doc = self.ledger.get(sid)
             for fid in list(doc.files.keys()):
-                self.ledger.remove_file(sid, fid)
+                if self.ledger.remove_file(sid, fid):
+                    files_deleted += 1
         except Exception:  # noqa: BLE001
             logger.exception("ledger file pointer cleanup failed session=%s", sid)
         return {

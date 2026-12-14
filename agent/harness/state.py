@@ -18,7 +18,8 @@ from harness.enums import MCP_TOOLS_ALL, ApprovalMode, CheckpointStatus
 class ContextFloors(TypedDict, total=False):
     """F0–F6 context modules (prefix-cache order). Built by ContextManager."""
 
-    system: str
+    system: str  # harness guardrails / tools (first SystemMessage)
+    system_caller: str  # API/persona system prompt (second SystemMessage)
     user_md: str
     agent_md: str
 
@@ -51,9 +52,13 @@ class AgentState(ContextFloors, total=False):
     reply: str
     approval_mode: str  # ApprovalMode value
 
-    # Judge retry hints
+    # External/post-draft revise hints (agent-visible via System note)
     judge_feedback: str
     previous_draft: str
+    bridge_round: int
+    bridge_continue: bool
+    # Last background workflow-run id for this turn (empty if jit).
+    bridge_workflow_run_id: str
 
     # HITL
     status: str  # CheckpointStatus value
@@ -65,6 +70,8 @@ class AgentState(ContextFloors, total=False):
     # Resume blob for OS; graph uses ``messages``
     messages_json: str
     turn_index: int
+    # Mid-turn running checkpoint counter (also on checkpoint docs).
+    tool_rounds: int
 
     # Working ReAct trail
     messages: Annotated[list, add_messages]
@@ -138,6 +145,9 @@ def checkpoint_doc(
             doc["tool_rounds"] = int(state.get("tool_rounds") or 0)
         except (TypeError, ValueError):
             doc["tool_rounds"] = 0
+    wid = state.get("bridge_workflow_run_id")
+    if wid is not None and str(wid).strip():
+        doc["bridge_workflow_run_id"] = str(wid).strip()
     through = state.get("compressed_through")
     try:
         doc["compressed_through"] = (

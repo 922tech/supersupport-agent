@@ -15,7 +15,6 @@ from mcp import ClientSession, types
 from mcp.client.streamable_http import streamablehttp_client
 
 from harness.hitl import ToolCategory, category_from_tool_descriptor
-from harness.turn_scope import active_session_id, active_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -195,17 +194,6 @@ class McpClient:
 
     # --- public sync API ----------------------------------------------------
 
-    @staticmethod
-    def _inject_context(arguments: dict[str, Any]) -> dict[str, Any]:
-        out = {k: v for k, v in arguments.items() if v is not None}
-        sid = active_session_id()
-        uid = active_user_id()
-        if sid and not out.get("session_id"):
-            out["session_id"] = sid
-        if uid and not out.get("user_id"):
-            out["user_id"] = uid
-        return out
-
     def list_tools(self, server: str) -> list[dict[str, Any]]:
         url = self.resolve(server)
         return _run_async(self._list_tools_async(url))
@@ -283,7 +271,7 @@ class McpClient:
         tool = (tool_name or "").strip()
         if not tool:
             raise ValueError("tool_name is required")
-        args = self._inject_context(dict(arguments or {}))
+        args = {k: v for k, v in dict(arguments or {}).items() if v is not None}
         return _run_async(self._call_tool_async(url, tool, args))
 
 

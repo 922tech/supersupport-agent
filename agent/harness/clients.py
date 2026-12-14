@@ -37,10 +37,10 @@ _checkpoint_repo: OpenSearchCheckpointRepository | None = None
 _resume_claim_repo: OpenSearchResumeClaimRepository | None = None
 _memory_repo: SessionMemoryRepository | None = None
 _ledger_repo: SessionLedgerRepository | None = None
-_file_store = None
 _session_config_repo: SessionConfigRepository | None = None
 _ltm_repo: Mem0LongTermMemoryRepository | None = None
 _kb_retriever: OpenSearchKbRetriever | None = None
+_agent_bridge = None
 
 
 def get_opensearch_client() -> OpenSearch:
@@ -142,20 +142,7 @@ def get_ledger_repo() -> SessionLedgerRepository:
         return _ledger_repo
 
 
-def get_file_store():
-    # TODO
-    """Local blob store for session files (under SESSION_DATA_DIR/files)."""
-    global _file_store
-    if _file_store is not None:
-        return _file_store
-    with _lock:
-        if _file_store is None:
-            from harness.config import get_settings
-            from harness.repos.ledger import LocalFileStore
 
-            root = get_settings().session_data_dir / "files"
-            _file_store = LocalFileStore(root)
-        return _file_store
 
 
 def get_session_config_repo() -> SessionConfigRepository:
@@ -198,3 +185,33 @@ def get_kb_retriever() -> OpenSearchKbRetriever:
                 embedding_client=embed,
             )
         return _kb_retriever
+
+
+def get_agent_bridge():
+    """Injectable AgentBridgeClient (Azm jit_run or stub)."""
+    global _agent_bridge
+    if _agent_bridge is not None:
+        return _agent_bridge
+    with _lock:
+        if _agent_bridge is None:
+            from harness.bridge import AzmAgentBridgeClient, StubAgentBridgeClient
+            from harness.config import get_settings
+
+            s = get_settings()
+            base = (s.azm_agent_base_url or "").strip()
+            key = (s.azm_agent_api_key or "").strip()
+            if base and key:
+                try:
+                    from ragflow_sdk import AzmAgentClient
+                except ImportError:
+                    from ragflow_sdk.azm_agent_client import AzmAgentClient  # type: ignore
+
+                client = AzmAgentClient(
+                    base_url=base,
+                    api_key=key,
+                    version=s.azm_agent_api_version or "v1",
+                )
+                _agent_bridge = AzmAgentBridgeClient(client)
+            else:
+                _agent_bridge = StubAgentBridgeClient()
+        return _agent_bridge

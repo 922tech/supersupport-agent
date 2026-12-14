@@ -16,9 +16,11 @@ from harness.config import Settings, get_io_executor, get_settings
 from harness.compress_templates import CompressTemplates
 from harness.hooks import get_active_patch
 from harness.context_summarizer import (
+    STUB_BODY_CHARS,
     ContextSummarizer,
 )
 from harness.prompts import SYSTEM_PROMPT
+from harness.turn_scope import get_turn_scope
 from harness.repos.history import HistoryMessage, HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
@@ -38,6 +40,44 @@ def _with_mcp_servers_block(prompt: str, servers: dict[str, str] | None) -> str:
         "Call list_mcp_tools(server) then call_mcp_tool(server, tool_name, arguments_json)."
     )
     return base + chr(10) + chr(10).join(lines)
+
+
+def _harness_system_prompt(settings: Settings | None = None) -> str:
+    """Harness-owned F0 text: env ``HARNESS_SYSTEM_PROMPT`` or built-in default."""
+    s = settings or get_settings()
+    text = (getattr(s, "harness_system_prompt", None) or "").strip()
+    return text or SYSTEM_PROMPT
+
+
+def _compose_system_floors(
+    *,
+    caller_prompt: str,
+    servers: dict[str, str] | None,
+    settings: Settings,
+    system_append: str = "",
+) -> tuple[str, str]:
+    """Return (harness_system, caller_system) sharing ``budget_system``.
+
+    Harness (guardrails + MCP names) is first and preferred under the budget;
+    caller persona is truncated into a reserved remainder.
+    """
+    tb = TokenBudget
+    base = _harness_system_prompt(settings)
+    append = (system_append or "").strip()
+    if append:
+        base = (base or "").rstrip() + "\n\n" + append
+    mcp_tail = _with_mcp_servers_block("", servers)
+    budget = max(1, int(settings.budget_system))
+    caller_raw = (caller_prompt or "").strip()
+    reserve = min(max(budget // 3, 128), budget // 2) if caller_raw else 0
+    mcp_cost = tb.estimate(mcp_tail) if mcp_tail else 0
+    body_budget = max(1, budget - reserve - mcp_cost)
+    body = tb.truncate_to(base, body_budget)
+    harness = (body.rstrip() + mcp_tail) if mcp_tail else body
+    remain = max(0, budget - tb.estimate(harness or ""))
+    caller = tb.truncate_to(caller_raw, remain) if caller_raw and remain > 0 else ""
+    return harness or "", caller or ""
+
 
 
 class ContextManager:
@@ -65,7 +105,11 @@ class ContextManager:
         self._settings = settings or get_settings()
         self._checkpoint = checkpoint_repo
         self._session_loader = session_loader
-        self._system_prompt = SYSTEM_PROMPT if system_prompt is None else system_prompt
+        self._system_prompt = (
+            _harness_system_prompt(self._settings)
+            if system_prompt is None
+            else system_prompt
+        )
         # Structured groups for the last build (not put on LangGraph state).
         self._groups: dict[
             str,
@@ -75,6 +119,9 @@ class ContextManager:
                 list[list[HistoryMessage]],
             ],
         ] = {}
+        # Full user-anchored turn groups from the same history load
+        # (before budget shed) — used by bridge context packer.
+        self._turn_groups: dict[str, list[list[HistoryMessage]]] = {}
         self._summarizer = ContextSummarizer(self._settings)
 
     def build(
@@ -147,31 +194,40 @@ class ContextManager:
         user_raw = f_user.result()
         agent_raw = f_agent.result()
         ltm_raw = f_ltm.result()
-        prompt = (
-            system_prompt
-            if system_prompt is not None
-            else (
-                (cfg.system_prompt if cfg and cfg.system_prompt else None)
-                or self._system_prompt
-            )
+        # Caller persona: explicit build arg → turn scope → session config.
+        scope = get_turn_scope()
+        scope_prompt = ""
+        if scope is not None:
+            scope_prompt = (scope.system_prompt or "").strip()
+        session_prompt = (
+            (cfg.system_prompt or "").strip() if cfg is not None else ""
         )
+        if system_prompt is not None:
+            caller = (system_prompt or "").strip()
+        elif scope_prompt:
+            caller = scope_prompt
+        else:
+            caller = session_prompt
+
         servers = dict(cfg.mcp_servers) if cfg else {}
-        prompt = _with_mcp_servers_block(prompt, servers)
-        system = tb.truncate_to(prompt, s.budget_system)
         patch = get_active_patch()
+        append = ""
         if patch is not None and (patch.system_append or "").strip():
-            extra = patch.system_append.strip()
-            system = tb.truncate_to(
-                (system or "").rstrip() + "\n\n" + extra,
-                s.budget_system,
-            )
+            append = patch.system_append.strip()
+        system, system_caller = _compose_system_floors(
+            caller_prompt=caller,
+            servers=servers,
+            settings=s,
+            system_append=append,
+        )
+
         user_md = tb.truncate_to(user_raw, s.budget_user_md)
         agent_md = tb.truncate_to(agent_raw, s.budget_agent_md)
         ltm = tb.truncate_to(ltm_raw, s.budget_ltm)
 
         templates = CompressTemplates()
         policy = ""
-        middle_n = int(s.middle_n)
+        context_window_budget = int(s.context_window_budget)
         if cfg is not None:
             raw_c = getattr(cfg, "compress", None)
             if isinstance(raw_c, CompressTemplates):
@@ -180,14 +236,15 @@ class ContextManager:
                 templates = CompressTemplates.from_dict(raw_c)
             policy = str(getattr(cfg, "compress_prompt", "") or "").strip()
             try:
-                cfg_mid = int(getattr(cfg, "middle_n", 0) or 0)
+                cfg_budget = int(getattr(cfg, "context_window_budget", 0) or 0)
             except (TypeError, ValueError):
-                cfg_mid = 0
-            if cfg_mid > 0:
-                middle_n = cfg_mid
+                cfg_budget = 0
+            if cfg_budget > 0:
+                context_window_budget = cfg_budget
 
         # Window on user-anchored groups so tool rows stay with their turn.
         groups = self._as_turn_groups(msgs)
+        self._turn_groups[session_id] = groups
         start_g = groups[: s.start_n]
         rest_g = groups[s.start_n :]
         tail_g = rest_g[-s.tail_n :] if rest_g else []
@@ -195,18 +252,21 @@ class ContextManager:
 
         fold = self._summarizer.fold_middle(
             middle_g,
-            middle_n=middle_n,
+            context_window_budget=context_window_budget,
             prior=prior,
             templates=templates,
             policy=policy,
             summarize=self._summarize_groups,
+            session_id=session_id,
         )
         middle_g = fold.middle_groups
         compressed = fold.compressed
         through = fold.compressed_through
 
         start_turns = tb.truncate_to(self._fmt_groups(start_g), s.budget_start_turns)
-        middle_turns = tb.truncate_to(self._fmt_groups(middle_g), s.budget_middle_turns)
+        middle_turns = tb.truncate_to(
+            self._fmt_groups(middle_g), context_window_budget
+        )
         tail_turns = tb.truncate_to(self._fmt_groups(tail_g), s.budget_tail_turns)
         datetime_line = datetime.now(timezone.utc).strftime("at %Y-%m-%d %H:%M %Z")
 
@@ -246,6 +306,7 @@ class ContextManager:
 
         floors: ContextFloors = {
             "system": system,
+            "system_caller": system_caller,
             "user_md": user_md,
             "agent_md": agent_md,
             "ltm": ltm,
@@ -315,8 +376,12 @@ class ContextManager:
         out: list[BaseMessage] = []
         session_id = state.get("session_id") or ""
 
-        # F0 — stable system
-        out.append(SystemMessage(content=state.get("system") or self._system_prompt))
+        # F0 — harness guardrails first, then caller persona (two SystemMessages).
+        harness = (state.get("system") or "").strip() or _harness_system_prompt(self._settings)
+        out.append(SystemMessage(content=harness))
+        caller = (state.get("system_caller") or "").strip()
+        if caller:
+            out.append(SystemMessage(content=caller))
 
         # F1 — session memory only (no LTM / history / datetime)
         memory_on = True
@@ -401,6 +466,17 @@ class ContextManager:
         out.append(HumanMessage(content=state.get("user_text") or ""))
         return out
 
+
+    def structured_turns(self, session_id: str) -> list[list[HistoryMessage]]:
+        """Return in-memory turn groups from the last ``build`` for this session.
+
+        Same history pass as floors — no second OpenSearch query.
+        """
+        sid = (session_id or "").strip()
+        if not sid:
+            return []
+        return list(self._turn_groups.get(sid) or [])
+
     def _groups_to_messages(
         self, groups: list[list[HistoryMessage]], *, stub_tools: bool
     ) -> list[BaseMessage]:
@@ -466,9 +542,14 @@ class ContextManager:
                 "(use search_session with query ref=<id> to retrieve full output)."
             )
             content = stub if stub_tools else (m.content or "")
+            from harness.tool_call_ids import normalize_tool_call_id, normalize_tool_calls
+
             return ToolMessage(
                 content=content,
-                tool_call_id=m.tool_call_id or m.turn_id or "unknown",
+                tool_call_id=normalize_tool_call_id(
+                    m.tool_call_id or m.turn_id or "unknown"
+                )
+                or "unknown",
                 name=m.tool_name or None,
             )
         # assistant (possibly with tool_calls)
@@ -481,7 +562,12 @@ class ContextManager:
             except Exception:  # noqa: BLE001
                 tool_calls = []
         if tool_calls:
-            return AIMessage(content=m.content or "", tool_calls=tool_calls)
+            from harness.tool_call_ids import normalize_tool_calls
+
+            return AIMessage(
+                content=m.content or "",
+                tool_calls=normalize_tool_calls(tool_calls),
+            )
         return AIMessage(content=m.content or "")
 
     @staticmethod
@@ -556,6 +642,7 @@ class ContextManager:
         on_failure_keep: str = "",
         summary_budget: int = 1200,
         prompt: str = "",
+        session_id: str = "",
     ) -> tuple[str, bool]:
         """Delegate for tests; production path uses ``fold_middle``."""
         return self._summarizer.summarize(
@@ -566,4 +653,5 @@ class ContextManager:
             on_failure_keep=on_failure_keep,
             summary_budget=summary_budget,
             prompt=prompt,
+            session_id=session_id,
         )

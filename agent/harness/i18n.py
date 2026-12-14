@@ -14,6 +14,14 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "fa": "متوجه نشدم. می‌توانید دوباره بگویید؟",
         "ar": "لم أفهم ذلك. هل يمكنك الإعادة؟",
     },
+    "bridge_abort_turn": {
+        "en": "I cannot continue with that request right now.",
+        "de": "Ich kann diese Anfrage gerade nicht fortsetzen.",
+        "es": "No puedo continuar con esa solicitud ahora.",
+        "fr": "Je ne peux pas poursuivre cette demande pour le moment.",
+        "fa": "الان نمی‌توانم این درخواست را ادامه دهم.",
+        "ar": "لا أستطيع متابعة هذا الطلب الآن.",
+    },
 }
 
 

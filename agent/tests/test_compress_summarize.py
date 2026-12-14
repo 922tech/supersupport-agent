@@ -85,8 +85,9 @@ def _overflow_settings():
     reset_settings()
     settings = get_settings()
     object.__setattr__(settings, "start_n", 1)
-    object.__setattr__(settings, "middle_n", 1)
     object.__setattr__(settings, "tail_n", 1)
+    # Tiny middle budget so short seeded turns overflow quickly.
+    object.__setattr__(settings, "context_window_budget", 1)
     return settings
 
 
@@ -103,17 +104,20 @@ def test_session_config_compress_prompt_roundtrip():
         compress_prompt="Summarize briefly.",
         compress=CompressTemplates(sections="## Active Task\n{summary_budget}"),
         middle_n=2,
+        context_window_budget=1500,
     )
     got = SessionConfig.from_dict(cfg.to_dict())
     assert got.compress_prompt == "Summarize briefly."
     assert got.compress.sections.startswith("## Active Task")
     assert got.middle_n == 2
+    assert got.context_window_budget == 1500
     empty = SessionConfig.from_dict(
         {"session_id": "s2", "system_prompt": "hi"}
     )
     assert empty.compress_prompt == ""
     assert empty.compress.preamble == ""
     assert empty.middle_n == 0
+    assert empty.context_window_budget == 0
 
 
 def test_api_create_and_get_compress_prompt(monkeypatch):
@@ -136,6 +140,7 @@ def test_api_create_and_get_compress_prompt(monkeypatch):
                 "handoff": "WRAP\n{summary}\nEND",
             },
             "middle_n": 3,
+            "context_window_budget": 1200,
         },
     )
     assert r.status_code == 200, r.text
@@ -143,11 +148,13 @@ def test_api_create_and_get_compress_prompt(monkeypatch):
     assert body["compress_prompt"] == "Keep only open tasks."
     assert body["compress"]["sections"].startswith("## Active Task")
     assert body["middle_n"] == 3
+    assert body["context_window_budget"] == 1200
 
     got = client.get("/v1/sessions/cmp-sess")
     assert got.status_code == 200
     assert got.json()["compress"]["handoff"].startswith("WRAP")
     assert got.json()["middle_n"] == 3
+    assert got.json()["context_window_budget"] == 1200
 
     defaulted = client.post(
         "/v1/sessions",
@@ -161,6 +168,7 @@ def test_api_create_and_get_compress_prompt(monkeypatch):
     assert defaulted.json()["compress_prompt"] == ""
     assert defaulted.json()["compress"]["preamble"] == ""
     assert defaulted.json()["middle_n"] == 0
+    assert defaulted.json()["context_window_budget"] == 0
 
 
 def test_summarize_uses_session_prompt_and_prior(monkeypatch):
@@ -263,7 +271,7 @@ def test_summarize_falls_back_when_llm_fails(monkeypatch):
 def test_build_triggers_summarizer_when_middle_overflows(monkeypatch):
     called: list[str] = []
 
-    def _fake_summarize(self, groups, *, templates=None, policy="", prior_compressed="", summary_budget=1200, prompt=""):
+    def _fake_summarize(self, groups, *, templates=None, policy="", prior_compressed="", on_failure_keep="", summary_budget=1200, prompt="", session_id=""):
         called.append(policy or prompt)
         return "compressed-note", True
 
@@ -288,7 +296,7 @@ def test_build_triggers_summarizer_when_middle_overflows(monkeypatch):
     assert floors["compressed_through"] >= 0
 
 
-def test_session_middle_n_threshold_overrides_settings(monkeypatch):
+def test_session_context_window_budget_overrides_settings(monkeypatch):
     called: list[int] = []
 
     def _fake_summarize(self, groups, **kwargs):
@@ -298,12 +306,12 @@ def test_session_middle_n_threshold_overrides_settings(monkeypatch):
     monkeypatch.setattr(ContextManager, "_summarize_groups", _fake_summarize)
     history = InMemoryHistoryRepository()
     settings = _overflow_settings()
-    # settings middle_n=1 would overflow with 6 turns; session middle_n=100 should not
+    # settings budget=1 would overflow; session budget=100000 should not
     configs = InMemorySessionConfigRepository()
     configs.create(
         session_id="thr",
         system_prompt="sys",
-        middle_n=100,
+        context_window_budget=100000,
     )
     _seed_turns(history, "thr", 6)
     floors = _cm(history, configs=configs, settings=settings).build(
@@ -388,7 +396,7 @@ def test_carry_forward_when_middle_does_not_overflow(monkeypatch):
         },
     )
     # Force non-overflow so F4 is carried forward without another summarize.
-    object.__setattr__(settings, "middle_n", 50)
+    object.__setattr__(settings, "context_window_budget", 100000)
     second = cm.build("cf", "q2", user_id="u")
     assert second["compressed"] == "NOTE-ONE"
     assert calls["n"] == 1  # no new summarize
@@ -511,7 +519,7 @@ def test_cache_beats_stale_checkpoint(monkeypatch):
             "checkpoint_id": "",
         }
     ]
-    object.__setattr__(settings, "middle_n", 50)
+    object.__setattr__(settings, "context_window_budget", 100000)
     second = cm.build("cache", "q2", user_id="u")
     assert second["compressed"] == "NEW-NOTE"
 
@@ -592,7 +600,8 @@ def test_checkpoint_worker_refreshes():
 def test_summarizer_timeout_keeps_prior(monkeypatch):
     class _Slow:
         def invoke(self, messages):
-            time.sleep(15)
+            # Longer than COMPRESS_TIMEOUT_S; must not block summarize wall-clock.
+            time.sleep(2.0)
             return SimpleNamespace(content="late")
 
     class _Factory:
@@ -604,12 +613,16 @@ def test_summarizer_timeout_keeps_prior(monkeypatch):
 
     monkeypatch.setattr("harness.llm.OpenRouterChatFactory", _Factory)
     monkeypatch.setattr("harness.context_summarizer.COMPRESS_TIMEOUT_S", 0.2)
+    t0 = time.perf_counter()
     out, advanced = _cm()._summarize_groups(
         [[_hist("user", "x"), _hist("assistant", "y")]],
         prior_compressed="PRIOR",
     )
+    elapsed = time.perf_counter() - t0
     assert out == "PRIOR"
     assert advanced is False
+    # Old bug: ThreadPoolExecutor __exit__ waited for the slow invoke (~2s+).
+    assert elapsed < 1.0, f"timeout leaked wait: {elapsed:.2f}s"
 
 
 def test_reject_inline_schema_keeps_prior(monkeypatch):
@@ -706,6 +719,7 @@ def test_session_templates_roundtrip_api(monkeypatch):
             "handoff": "H {summary}",
         },
         "middle_n": 2,
+        "context_window_budget": 900,
     }
     r = client.post("/v1/sessions", json=payload)
     assert r.status_code == 200, r.text
@@ -713,6 +727,7 @@ def test_session_templates_roundtrip_api(monkeypatch):
     assert g["compress"]["fresh"].startswith("F ")
     assert g["compress"]["handoff"] == "H {summary}"
     assert g["middle_n"] == 2
+    assert g["context_window_budget"] == 900
 
 
 def test_session_templates_drive_summarizer(monkeypatch):
@@ -881,7 +896,7 @@ def test_f4_bytes_stable_between_compressions(monkeypatch):
             "status": "complete",
         },
     )
-    object.__setattr__(settings, "middle_n", 50)
+    object.__setattr__(settings, "context_window_budget", 100000)
     f2 = cm.build("st", "q2", user_id="u")
     m1 = cm.to_llm_messages({**f1, "session_id": "st", "user_text": "q1"})
     m2 = cm.to_llm_messages({**f2, "session_id": "st", "user_text": "q2"})

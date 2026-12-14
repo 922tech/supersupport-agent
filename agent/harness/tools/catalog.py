@@ -406,11 +406,11 @@ def call_mcp_tool(server: str, tool_name: str, arguments_json: str = "{}") -> st
 
 @tool
 def files_list() -> str:
-    """List files uploaded for this session (name, mime, size, file_id).
+    """List session file metadata stubs (name, mime, size, url, file_id).
 
-    Use before deciding how to process a user upload. Pass file_id to
-    read_file_text or files_delete. Precision facts stay in ledger_get — this
-    list is only the session ``files`` map.
+    Harness does not store file bytes — chat media arrives as per-turn
+    attachments. Precision facts stay in ledger_get; this list is only the
+    session ``files`` metadata map.
     """
     session_id = active_session_id()
     if not session_id:
@@ -436,11 +436,12 @@ def files_list() -> str:
 
 @tool
 def read_file_text(file_id: str, max_chars: int = 50000) -> str:
-    """Read a session file as UTF-8 text (text/*, json, csv, markdown, etc.).
+    """Return metadata for a session file stub (harness does not store bytes).
 
-    For images/PDFs/audio use a dedicated tool when available — do not call this
-    on binary mime types. max_chars truncates large files.
+    Chat attachments are ephemeral stubs (+ url) on the turn. This tool only
+    echoes ledger metadata when present; it never reads binary content.
     """
+    _ = max_chars
     session_id = active_session_id()
     if not session_id:
         return json.dumps({"ok": False, "error": "NO_SESSION"})
@@ -448,53 +449,27 @@ def read_file_text(file_id: str, max_chars: int = 50000) -> str:
     if not fid:
         return json.dumps({"ok": False, "error": "FILE_ID_REQUIRED"})
     try:
-        from harness.clients import get_file_store, get_ledger_repo
+        from harness.clients import get_ledger_repo
 
         doc = get_ledger_repo().get(session_id)
         meta = doc.files.get(fid)
         if meta is None or meta.status != "active":
             return json.dumps({"ok": False, "error": "NOT_FOUND", "file_id": fid})
-        data = get_file_store().get(session_id, fid)
-    except FileNotFoundError:
-        return json.dumps({"ok": False, "error": "NOT_FOUND", "file_id": fid})
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"ok": False, "error": str(exc), "file_id": fid})
-    mime = (meta.mime or "").lower()
-    textish = (
-        mime.startswith("text/")
-        or mime in {"application/json", "application/xml", "application/csv"}
-        or mime.endswith("+json")
-        or mime.endswith("+xml")
-        or meta.name.lower().endswith(
-            (".txt", ".md", ".csv", ".json", ".xml", ".log", ".yaml", ".yml")
-        )
-    )
-    if not textish:
-        return json.dumps(
-            {
-                "ok": False,
-                "error": "UNSUPPORTED_MIME",
-                "file_id": fid,
-                "mime": meta.mime,
-                "hint": "use an image/pdf/audio tool for this file",
-            }
-        )
-    try:
-        body = data.decode("utf-8")
-    except UnicodeDecodeError:
-        body = data.decode("utf-8", errors="replace")
-    limit = max(1, min(int(max_chars or 50000), 200_000))
-    truncated = len(body) > limit
-    if truncated:
-        body = body[:limit]
     return json.dumps(
         {
-            "ok": True,
+            "ok": False,
+            "error": "NOT_STORED",
             "file_id": fid,
             "name": meta.name,
             "mime": meta.mime,
-            "truncated": truncated,
-            "text": body,
+            "url": getattr(meta, "url", "") or "",
+            "size": meta.size,
+            "hint": (
+                "Harness does not persist file bytes. Use the attachment url "
+                "from the turn stub when the client supplied one."
+            ),
         },
         ensure_ascii=False,
     )
@@ -539,7 +514,7 @@ CORE_TOOLS = [
     read_file_text,
     files_delete,
     list_pages,
-    retrieve_kb,
+    # retrieve_kb,
     search_session,
     list_mcp_tools,
     call_mcp_tool,

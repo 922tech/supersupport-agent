@@ -20,6 +20,7 @@ class E2EConfig:
     ttl_seconds: int = 5
     compress_count: int = 2
     middle_n: int = 4
+    context_window_budget: int = 200
     max_overflow_turns: int = 40
     watch_dirs: list[Path] = field(default_factory=list)
     session_data_dir: Path = field(
@@ -73,6 +74,10 @@ class E2EConfig:
             or os.environ.get("E2E_MIDDLE_N")
             or 4
         )
+        context_window_budget = int(
+            userdata.get("context_window_budget")
+            or os.getenv("E2E_CONTEXT_WINDOW_BUDGET", "200")
+        )
         max_overflow_turns = int(
             userdata.get("max_overflow_turns")
             or os.environ.get("E2E_MAX_OVERFLOW_TURNS")
@@ -96,6 +101,7 @@ class E2EConfig:
             ttl_seconds=ttl,
             compress_count=compress_count,
             middle_n=middle_n,
+            context_window_budget=context_window_budget,
             max_overflow_turns=max_overflow_turns,
             watch_dirs=watch,
             session_data_dir=session_data_dir,

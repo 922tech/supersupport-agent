@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import re
-import shutil
 import uuid
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
@@ -60,15 +59,16 @@ _FILE_NAME_MAX = 255
 
 
 class FileMeta(BaseModel):
-    """Pointer to a session file blob (bytes live in LocalFileStore)."""
+    """File metadata stub only. Harness never stores binary content."""
 
     name: str
     mime: str = "application/octet-stream"
     size: int = 0
     status: FileStatus = "active"
     created_at: str = ""
+    url: str = ""
 
-    @field_validator("name", "mime", "created_at", mode="before")
+    @field_validator("name", "mime", "created_at", "url", mode="before")
     @classmethod
     def _strip_str(cls, v: Any) -> str:
         return "" if v is None else str(v).strip()
@@ -214,6 +214,7 @@ def build_file_meta(
     size: int,
     status: str = "active",
     created_at: str = "",
+    url: str = "",
 ) -> FileMeta:
     return FileMeta(
         name=normalize_file_name(name),
@@ -221,6 +222,7 @@ def build_file_meta(
         size=max(0, int(size or 0)),
         status=normalize_file_status(status),  # type: ignore[arg-type]
         created_at=(created_at or "").strip() or _now(),
+        url=(url or "").strip(),
     )
 
 
@@ -233,50 +235,7 @@ def upsert_file_on_doc(
     return doc.model_copy(update={"files": files, "updated_at": _now()})
 
 
-class LocalFileStore:
-    """Session-scoped blob store on local disk (S3-swappable later)."""
 
-    def __init__(self, root: Path | str) -> None:
-        self.root = Path(root)
-
-    def _dir(self, session_id: str) -> Path:
-        sid = (session_id or "").strip()
-        if not sid:
-            raise ValueError("session_id required")
-        return self.root / sid
-
-    def _path(self, session_id: str, file_id: str) -> Path:
-        fid = normalize_file_id(file_id)
-        return self._dir(session_id) / fid
-
-    def put(self, session_id: str, file_id: str, data: bytes) -> int:
-        if data is None:
-            raise ValueError("data required")
-        path = self._path(session_id, file_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        return len(data)
-
-    def get(self, session_id: str, file_id: str) -> bytes:
-        path = self._path(session_id, file_id)
-        if not path.is_file():
-            raise FileNotFoundError(f"file not found: {file_id}")
-        return path.read_bytes()
-
-    def delete(self, session_id: str, file_id: str) -> bool:
-        path = self._path(session_id, file_id)
-        if not path.is_file():
-            return False
-        path.unlink()
-        return True
-
-    def delete_session(self, session_id: str) -> int:
-        d = self._dir(session_id)
-        if not d.is_dir():
-            return 0
-        n = sum(1 for p in d.iterdir() if p.is_file())
-        shutil.rmtree(d, ignore_errors=True)
-        return n
 
 
 def build_entry(

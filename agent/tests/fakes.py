@@ -218,7 +218,7 @@ class LaggyCheckpointRepository(InMemoryCheckpointRepository):
             self._flush(sid)
 
 class InMemoryResumeClaimRepository:
-    """Test double for ResumeClaimRepository."""
+    """Test double for ResumeClaimRepository (+ turn idempotency docs)."""
 
     def __init__(self) -> None:
         self._claims: dict[str, dict[str, Any]] = {}
@@ -247,6 +247,28 @@ class InMemoryResumeClaimRepository:
 
         raw = self._claims.get((confirmation_id or "").strip())
         return ResumeClaim.from_dict(raw) if raw else None
+
+    def try_create_doc(self, doc_id: str, body: dict[str, Any]) -> bool:
+        did = (doc_id or "").strip()
+        if not did:
+            raise ValueError("doc_id required")
+        if did in self._claims:
+            return False
+        self._claims[did] = dict(body or {})
+        return True
+
+    def get_doc(self, doc_id: str) -> dict[str, Any] | None:
+        raw = self._claims.get((doc_id or "").strip())
+        return dict(raw) if raw is not None else None
+
+    def put_doc(
+        self, doc_id: str, body: dict[str, Any], *, refresh: bool = False
+    ) -> None:
+        _ = refresh
+        did = (doc_id or "").strip()
+        if not did:
+            raise ValueError("doc_id required")
+        self._claims[did] = dict(body or {})
 
 
 class NullLtmRepository(LongTermMemoryRepository):
@@ -316,8 +338,12 @@ class InMemorySessionConfigRepository:
         compress_prompt: str = "",
         compress=None,
         middle_n: int = 0,
+        context_window_budget: int = 0,
         mid_turn_checkpoint_every_n: int = 3,
         mid_turn_checkpoint_min_interval_s: float = 60.0,
+        bridges=None,
+        hooks_enabled: bool = True,
+        max_turns: int = 0,
         overwrite: bool = False,
     ) -> SessionConfig:
         from harness.compress_templates import CompressTemplates, validate_compress_templates
@@ -337,6 +363,12 @@ class InMemorySessionConfigRepository:
             raise ValueError("middle_n must be an integer") from exc
         if mid < 0:
             raise ValueError("middle_n must be >= 0")
+        try:
+            cwb = int(context_window_budget or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("context_window_budget must be an integer") from exc
+        if cwb < 0:
+            raise ValueError("context_window_budget must be >= 0")
         try:
             every_n = int(mid_turn_checkpoint_every_n)
         except (TypeError, ValueError) as exc:
@@ -360,6 +392,16 @@ class InMemorySessionConfigRepository:
                 compress if isinstance(compress, dict) else {}
             )
         validate_compress_templates(templates)
+        from harness.bridge import BridgesConfig
+
+        _bridges = BridgesConfig.from_mapping(bridges)
+        try:
+            _max_turns = int(max_turns or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("max_turns must be an integer") from exc
+        if _max_turns < 0:
+            raise ValueError("max_turns must be >= 0")
+        _hooks_enabled = bool(hooks_enabled)
         cfg = SessionConfig(
             session_id=sid,
             system_prompt=(system_prompt or "").strip(),
@@ -370,8 +412,12 @@ class InMemorySessionConfigRepository:
             compress_prompt=(compress_prompt or "").strip(),
             compress=templates,
             middle_n=mid,
+            context_window_budget=cwb,
             mid_turn_checkpoint_every_n=every_n,
             mid_turn_checkpoint_min_interval_s=min_interval,
+            bridges=_bridges,
+            hooks_enabled=_hooks_enabled,
+            max_turns=_max_turns,
         )
         if not cfg.system_prompt:
             raise ValueError("system_prompt is required")

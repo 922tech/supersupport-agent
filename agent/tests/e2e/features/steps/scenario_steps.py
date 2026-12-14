@@ -229,6 +229,8 @@ def step_controlled_session(context):
             setup.user_id = val
         elif key == "middle_n":
             setup.middle_n = int(val)
+        elif key == "context_window_budget":
+            setup.context_window_budget = int(val)
         elif key == "max_messages":
             setup.max_messages = int(val)
         elif key == "approval_mode":

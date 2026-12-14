@@ -108,6 +108,7 @@ class Setup:
     user_id: str = ""
     system_prompt: str = "You are the QA harness agent."
     middle_n: int = 4
+    context_window_budget: int = 200
     max_messages: int = 100
     memory_enabled: bool = True
     ltm_enabled: bool = True
@@ -438,6 +439,7 @@ class World:
             "compress_prompt": "",
             "compress": {},
             "middle_n": setup.middle_n,
+            "context_window_budget": setup.context_window_budget,
             "session_id": sid,
         }
         body = api.create_session(payload)
@@ -455,6 +457,7 @@ class World:
                 session_id=context.session_id,
                 user_id=setup.user_id,
                 middle_n=setup.middle_n,
+                context_window_budget=setup.context_window_budget,
                 approval_mode=setup.approval_mode,
                 mcp_servers=list(servers),
             )
@@ -579,6 +582,7 @@ def _parse_setup(raw: Any) -> Setup:
             data.get("system_prompt") or "You are the QA harness agent."
         ),
         middle_n=int(data.get("middle_n") or 4),
+        context_window_budget=int(data.get("context_window_budget") or 200),
         max_messages=int(data.get("max_messages") or 100),
         memory_enabled=bool(data.get("memory_enabled", True)),
         ltm_enabled=bool(data.get("ltm_enabled", True)),

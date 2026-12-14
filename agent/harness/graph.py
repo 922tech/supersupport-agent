@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 import json
 from typing import Any
 
@@ -21,6 +25,7 @@ from harness.prompts import SYSTEM_PROMPT_NO_TOOLS
 from harness.live_tts import LiveTtsBridge
 from harness.usage import (
     estimate_message_tokens,
+    parse_cost_from_message,
     parse_usage_from_message,
     record_and_emit_usage,
 )
@@ -32,7 +37,7 @@ from harness.runtime import (
 )
 from harness.context import ContextManager
 from harness.llm import OpenRouterChatFactory
-from harness.observability import langfuse_turn, record_turn_context, set_turn_output
+from harness.observability import observe_turn, record_turn_context, set_turn_output
 from harness.clients import (
     get_checkpoint_repo,
     get_history_repo,
@@ -44,6 +49,11 @@ from harness.repos.history import HistoryRepository
 from harness.repos.ltm import LongTermMemoryRepository
 from harness.repos.memory import SessionMemoryRepository
 from harness.enums import CheckpointStatus
+from harness.turn_cancel import (
+    TurnCancelled,
+    is_turn_stop_requested,
+    raise_if_turn_cancelled,
+)
 from harness.mid_turn import checkpoint_after_successful_tool_round
 from harness.state import AgentState
 from harness.tools import CORE_TOOLS, get_agent_tools
@@ -76,7 +86,8 @@ class SupportAgentGraph:
         self._llm = factory.create(tools=self._tools)
         # self._judge = AnswerJudge(factory)  # judge disabled
         self._tool_node = ToolNode(self._tools)
-        self._app = self._compile()
+        self._app = self._compile(post_draft=False)
+        self._app_bridge = self._compile(post_draft=True)
 
     def ensure_ready(self) -> None:
         self._history.ensure_ready()
@@ -90,16 +101,31 @@ class SupportAgentGraph:
         self._tools = tools
         self._llm = self._llm_factory.create(tools=tools)
         self._tool_node = ToolNode(tools)
-        self._app = self._compile()
+        self._app = self._compile(post_draft=False)
+        self._app_bridge = self._compile(post_draft=True)
 
-    def _compile(self):
+
+    def _compile(self, *, post_draft: bool = False):
         builder = StateGraph(AgentState)
         builder.add_node("agent", self._agent_node)
         builder.add_node("tools", self._tools_node)
         builder.add_edge(START, "agent")
-        builder.add_conditional_edges(
-            "agent", self._route, {"tools": "tools", "end": END}
-        )
+        if post_draft:
+            builder.add_node("bridge", self._bridge_node)
+            builder.add_conditional_edges(
+                "agent",
+                self._route_with_bridge,
+                {"tools": "tools", "bridge": "bridge", "end": END},
+            )
+            builder.add_conditional_edges(
+                "bridge",
+                self._route_after_bridge,
+                {"agent": "agent", "end": END},
+            )
+        else:
+            builder.add_conditional_edges(
+                "agent", self._route, {"tools": "tools", "end": END}
+            )
         builder.add_conditional_edges(
             "tools",
             self._route_after_tools,
@@ -107,8 +133,168 @@ class SupportAgentGraph:
         )
         return builder.compile()
 
+    def _route_with_bridge(self, state: AgentState) -> str:
+        msgs = state.get("messages") or []
+        if not msgs:
+            return "end"
+        last = msgs[-1]
+        if isinstance(last, AIMessage) and last.tool_calls:
+            return "tools"
+        return "bridge"
+
+    def _route_after_bridge(self, state: AgentState) -> str:
+        if state.get("bridge_continue"):
+            return "agent"
+        return "end"
+
+    def _bridge_node(
+        self, state: AgentState, config: RunnableConfig | None = None
+    ) -> dict[str, Any]:
+        """Post-draft external reasoning gate (compile-time graph only)."""
+        from harness.bridge import (
+            BridgeInput,
+            BridgeOutput,
+            BridgeRunHandle,
+            feedback_as_system_text,
+            history_content_from_output,
+            pack_bridge_context,
+        )
+        from harness.clients import get_agent_bridge
+        from harness.turn_scope import (
+            append_bridge_history,
+            clear_bridge_handle,
+            get_turn_scope,
+            set_bridge_handle,
+        )
+
+        scope = get_turn_scope()
+        binding = None if scope is None else scope.bridges.post_draft
+        if binding is None or not binding.is_active():
+            return {"bridge_continue": False}
+
+        round_i = int(state.get("bridge_round") or 1)
+        max_rounds = max(1, int(binding.max_rounds or 1))
+        draft = (state.get("reply") or "").strip()
+        if not draft:
+            msgs = state.get("messages") or []
+            for m in reversed(msgs):
+                if isinstance(m, AIMessage) and not m.tool_calls:
+                    c = m.content
+                    draft = c.strip() if isinstance(c, str) else str(c or "")
+                    break
+
+        packed = pack_bridge_context(
+            structured_turns=self._context.structured_turns(
+                str(state.get("session_id") or "")
+            ),
+            n_last_turns=binding.context.n_last_turns,
+            include=binding.context.include,
+            in_turn_messages=state.get("messages") or [],
+        )
+        bridge_input = BridgeInput(
+            round=round_i,
+            max_rounds=max_rounds,
+            phase="post_draft",
+            session_id=str(state.get("session_id") or ""),
+            user_text=str(state.get("user_text") or ""),
+            draft=draft,
+            context={
+                "n_last_turns": binding.context.n_last_turns,
+                "include": list(binding.context.include),
+                "messages": packed,
+            },
+        )
+
+        def _on_event(ev: dict[str, Any]) -> None:
+            msg = ""
+            if isinstance(ev, dict):
+                msg = str(ev.get("content") or ev.get("message") or "").strip()
+            if msg:
+                emit_status(msg)
+
+        handle = BridgeRunHandle(
+            agent_id=binding.canvas_id,
+            session_id=str(state.get("session_id") or ""),
+            phase="post_draft",
+            round=round_i,
+            execution=binding.execution,
+        )
+        set_bridge_handle(handle)
+        try:
+            out: BridgeOutput = get_agent_bridge().run(
+                binding.canvas_id,
+                bridge_input,
+                stream=True,
+                on_event=_on_event,
+                execution=binding.execution,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("post_draft bridge failed; accepting draft")
+            return {"bridge_continue": False, "bridge_round": round_i}
+        finally:
+            clear_bridge_handle()
+
+        if out.workflow_run_id:
+            handle.workflow_run_id = out.workflow_run_id
+
+        if out.persist_history:
+            append_bridge_history(
+                history_content_from_output(out),
+                phase="post_draft",
+                round=round_i,
+            )
+
+        run_id = (out.workflow_run_id or "").strip()
+
+        if out.approved:
+            upd = {
+                "bridge_continue": False,
+                "bridge_round": round_i,
+                "judge_feedback": "",
+                "previous_draft": "",
+            }
+            if run_id:
+                upd["bridge_workflow_run_id"] = run_id
+            return upd
+
+        if round_i >= max_rounds:
+            emit_status("Continuing with the current draft…")
+            upd = {
+                "bridge_continue": False,
+                "bridge_round": round_i,
+                "judge_feedback": "",
+                "previous_draft": "",
+            }
+            if run_id:
+                upd["bridge_workflow_run_id"] = run_id
+            return upd
+
+        feedback_s = feedback_as_system_text(out.feedback)
+        upd = {
+            "bridge_continue": True,
+            "bridge_round": round_i + 1,
+            "judge_feedback": feedback_s,
+            "previous_draft": draft,
+            "reply": "",
+        }
+        if run_id:
+            upd["bridge_workflow_run_id"] = run_id
+        return upd
+
+
+
+    def _app_for_turn(self):
+        from harness.turn_scope import get_turn_scope
+
+        scope = get_turn_scope()
+        if scope is not None and scope.bridges.post_draft.is_active():
+            return self._app_bridge
+        return self._app
+
     def _route_after_tools(self, state: AgentState) -> str:
         if state.get("status") == CheckpointStatus.AWAITING_CONFIRMATION:
+            return "end"
+        if is_turn_stop_requested(str(state.get("session_id") or "")):
             return "end"
         return "agent"
 
@@ -128,7 +314,9 @@ class SupportAgentGraph:
         for tc in last.tool_calls:
             name = str(tc.get("name") or "")
             args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
-            call_id = str(tc.get("id") or "")
+            from harness.tool_call_ids import normalize_tool_call_id
+
+            call_id = normalize_tool_call_id(str(tc.get("id") or ""))
             tool = tool_by_name.get(name)
             if tool is None:
                 tool_messages.append(
@@ -176,6 +364,7 @@ class SupportAgentGraph:
                 )
             )
         checkpoint_after_successful_tool_round(dict(state), tool_messages)
+        raise_if_turn_cancelled(str(state.get("session_id") or ""))
         return {
             "messages": tool_messages,
             "status": CheckpointStatus.COMPLETE,
@@ -196,13 +385,26 @@ class SupportAgentGraph:
         session_id = state["session_id"]
         user_text = state["user_text"]
         user_id = (state.get("user_id") or "").strip()
+        raise_if_turn_cancelled(session_id)
 
         # Build F0–F6 once per turn so the left prefix stays byte-stable across
         # ReAct tool rounds; mid-turn only appends working tool messages.
         if not state.get("messages"):
-            ctx_update = self._context.build(
-                session_id, user_text, user_id=user_id
-            )
+            from harness.state import floors_of
+            from harness.turn_scope import get_turn_bridge_runtime
+
+            rt = get_turn_bridge_runtime()
+            if (
+                rt is not None
+                and rt.context_prepared
+                and rt.floors is not None
+                and state.get("datetime_line") is not None
+            ):
+                ctx_update = dict(floors_of(state))
+            else:
+                ctx_update = self._context.build(
+                    session_id, user_text, user_id=user_id
+                )
             record_turn_context(dict(ctx_update))
             merged: AgentState = {**state, **ctx_update}
             lc_messages = self._context.to_llm_messages(merged)
@@ -210,7 +412,7 @@ class SupportAgentGraph:
             draft = (state.get("previous_draft") or "").strip()
             if feedback:
                 note = (
-                    "Judge feedback on your previous draft (retry with tools allowed):\n"
+                    "Revision notes on your previous draft (retry with tools allowed):\n"
                     f"{feedback}\n"
                 )
                 if draft:
@@ -224,7 +426,7 @@ class SupportAgentGraph:
                     ]
                 else:
                     lc_messages = [*lc_messages, SystemMessage(content=note)]
-                emit_status("Trying again with judge feedback…")
+                emit_status("Revising the draft…")
             else:
                 emit_status("Thinking about your question…")
         else:
@@ -235,6 +437,23 @@ class SupportAgentGraph:
                 *self._context.to_llm_messages(state),
                 *list(state["messages"]),
             ]
+            feedback = (state.get("judge_feedback") or "").strip()
+            draft = (state.get("previous_draft") or "").strip()
+            if feedback:
+                note = (
+                    "Revision notes on your previous draft "
+                    "(retry with tools allowed):\n"
+                    f"{feedback}\n"
+                )
+                if draft:
+                    note += f"\nPrevious draft:\n{draft}\n"
+                lc_messages = [*lc_messages, SystemMessage(content=note)]
+                emit_status("Revising the draft…")
+                ctx_update = {
+                    **ctx_update,
+                    "judge_feedback": "",
+                    "previous_draft": "",
+                }
 
         # Live context fill before this LLM round (tiktoken vs budget_total).
         from harness.config import get_settings
@@ -286,6 +505,12 @@ class SupportAgentGraph:
 
     def _llm_for_turn(self):
         tools = self._tools_for_turn()
+        from harness.turn_scope import get_turn_scope
+
+        scope = get_turn_scope()
+        turn_llm = None if scope is None else scope.llm
+        if turn_llm is not None:
+            return self._llm_factory.create(tools=tools, turn_llm=turn_llm), tools
         # Reuse the pre-bound LLM when the full core set is active.
         if len(tools) == len(self._tools):
             return self._llm, tools
@@ -303,6 +528,15 @@ class SupportAgentGraph:
         llm, _tools = self._llm_for_turn()
         last_in = 0
         last_out = 0
+        last_cost = 0.0
+        recorded_cost_entry = False
+
+        def _safe_cost(message: Any) -> tuple[float, dict | None]:
+            try:
+                return parse_cost_from_message(message)
+            except Exception:  # noqa: BLE001
+                return 0.0, None
+
         for chunk in llm.stream(lc_messages, config=config):
             if not isinstance(chunk, AIMessageChunk):
                 # Fallback: treat as a full message (non-streaming providers).
@@ -313,24 +547,52 @@ class SupportAgentGraph:
                         tts.feed(text)
                         streamed = True
                     inp, out = parse_usage_from_message(chunk)
-                    if inp or out:
-                        record_and_emit_usage(input_tokens=inp, output_tokens=out)
+                    cost, cost_entry = _safe_cost(chunk)
+                    if inp or out or cost or cost_entry:
+                        record_and_emit_usage(
+                            input_tokens=inp,
+                            output_tokens=out,
+                            cost=cost,
+                            cost_entry=cost_entry,
+                        )
                     return chunk, streamed, tts
                 continue
+            if is_turn_stop_requested():
+                tts.cancel()
+                if streamed:
+                    emit_token_clear()
+                raise TurnCancelled()
             delta = self._message_text(chunk)
             if delta:
                 emit_token(delta)
                 tts.feed(delta)
                 streamed = True
             inp, out = parse_usage_from_message(chunk)
-            if inp or out:
+            cost, cost_entry = _safe_cost(chunk)
+            if inp or out or cost or cost_entry:
                 # Stream chunk usually carries cumulative usage for this call;
                 # record only the delta vs last seen on this stream.
                 d_in = max(0, inp - last_in)
                 d_out = max(0, out - last_out)
+                try:
+                    d_cost = max(0.0, float(cost or 0.0) - last_cost)
+                    last_cost = max(last_cost, float(cost or 0.0))
+                except (TypeError, ValueError):
+                    d_cost = 0.0
                 last_in, last_out = inp, out
-                if d_in or d_out:
-                    record_and_emit_usage(input_tokens=d_in, output_tokens=d_out)
+                entry = None
+                if cost_entry and not recorded_cost_entry:
+                    entry = cost_entry
+                    recorded_cost_entry = True
+                elif cost_entry and d_cost:
+                    entry = cost_entry
+                if d_in or d_out or d_cost or entry:
+                    record_and_emit_usage(
+                        input_tokens=d_in,
+                        output_tokens=d_out,
+                        cost=d_cost,
+                        cost_entry=entry,
+                    )
             if accumulated is None:
                 accumulated = chunk
             else:
@@ -339,17 +601,27 @@ class SupportAgentGraph:
         if accumulated is None:
             return AIMessage(content=""), False, tts
         # Final fallback if usage only landed on the accumulated message.
-        if last_in == 0 and last_out == 0:
+        if last_in == 0 and last_out == 0 and last_cost == 0.0:
             inp, out = parse_usage_from_message(accumulated)
-            if inp or out:
-                record_and_emit_usage(input_tokens=inp, output_tokens=out)
+            cost, cost_entry = _safe_cost(accumulated)
+            if inp or out or cost or cost_entry:
+                record_and_emit_usage(
+                    input_tokens=inp,
+                    output_tokens=out,
+                    cost=cost,
+                    cost_entry=cost_entry,
+                )
+        from harness.tool_call_ids import normalize_tool_calls
+
         return (
             AIMessage(
                 content=accumulated.content,
                 additional_kwargs=dict(accumulated.additional_kwargs or {}),
                 response_metadata=dict(accumulated.response_metadata or {}),
-                tool_calls=list(accumulated.tool_calls or []),
-                invalid_tool_calls=list(accumulated.invalid_tool_calls or []),
+                tool_calls=normalize_tool_calls(list(accumulated.tool_calls or [])),
+                invalid_tool_calls=normalize_tool_calls(
+                    list(accumulated.invalid_tool_calls or [])
+                ),
                 id=accumulated.id,
                 usage_metadata=getattr(accumulated, "usage_metadata", None),
             ),
@@ -415,30 +687,39 @@ class SupportAgentGraph:
         """Single ReAct turn. Returns (reply, final state) for outbox persistence."""
         settings = get_settings()
         uid = (user_id or "").strip()
-        with langfuse_turn(
+        with observe_turn(
             session_id=session_id,
             user_text=user_text,
             user_id=uid,
-        ) as lf_config:
-            round_cfg = dict(lf_config or {})
+        ) as obs_config:
+            round_cfg = dict(obs_config or {})
             if round_cfg:
                 round_cfg["run_name"] = "react-round-1"
             if max_turns is not None:
                 round_cfg["recursion_limit"] = int(max_turns)
-            out = self._app.invoke(
-                {
-                    "session_id": session_id,
-                    "user_id": uid,
-                    "user_text": user_text,
-                    "reply": "",
-                    "messages": [],
-                    "judge_feedback": "",
-                    "previous_draft": "",
-                    "was_compressed": False,
-                    "status": CheckpointStatus.COMPLETE,
-                    "confirmation_id": "",
-                    "pending": {},
-                },
+            from harness.turn_scope import get_turn_bridge_runtime
+
+            init_state: dict[str, Any] = {
+                "session_id": session_id,
+                "user_id": uid,
+                "user_text": user_text,
+                "reply": "",
+                "messages": [],
+                "judge_feedback": "",
+                "previous_draft": "",
+                "bridge_round": 1,
+                "bridge_continue": False,
+                "bridge_workflow_run_id": "",
+                "was_compressed": False,
+                "status": CheckpointStatus.COMPLETE,
+                "confirmation_id": "",
+                "pending": {},
+            }
+            rt = get_turn_bridge_runtime()
+            if rt is not None and rt.context_prepared and rt.floors:
+                init_state.update(rt.floors)
+            out = self._app_for_turn().invoke(
+                init_state,
                 config=round_cfg or None,
             )
             reply = (out.get("reply") or "").strip()
@@ -448,7 +729,7 @@ class SupportAgentGraph:
                         c = m.content
                         reply = c.strip() if isinstance(c, str) else str(c)
                         break
-            set_turn_output(lf_config, reply=reply)
+            set_turn_output(obs_config, reply=reply)
             return reply, dict(out or {})
 
             # --- judge loop (disabled) ---
@@ -476,12 +757,12 @@ class SupportAgentGraph:
         """Resume ReAct after HITL approve/reject ToolMessage is appended."""
         settings = get_settings()
         uid = (user_id or "").strip()
-        with langfuse_turn(
+        with observe_turn(
             session_id=session_id,
             user_text=user_text,
             user_id=uid,
-        ) as lf_config:
-            round_cfg = dict(lf_config or {})
+        ) as obs_config:
+            round_cfg = dict(obs_config or {})
             if round_cfg:
                 round_cfg["run_name"] = "react-resume"
             inv: dict[str, Any] = {
@@ -511,7 +792,7 @@ class SupportAgentGraph:
             ):
                 if k in turn_modules:
                     inv[k] = turn_modules[k]
-            out = self._app.invoke(inv, config=round_cfg or None)
+            out = self._app_for_turn().invoke(inv, config=round_cfg or None)
             reply = (out.get("reply") or "").strip()
             if not reply:
                 for m in reversed(out.get("messages") or []):
@@ -519,7 +800,7 @@ class SupportAgentGraph:
                         c = m.content
                         reply = c.strip() if isinstance(c, str) else str(c)
                         break
-            set_turn_output(lf_config, reply=reply)
+            set_turn_output(obs_config, reply=reply)
             return reply, dict(out or {})
 
     def _fallback_no_tools(
@@ -534,6 +815,7 @@ class SupportAgentGraph:
     ) -> str:
         """Same SuperSupport role, no tools: answer from current context after judge reject."""
         ctx = self._context.build(session_id, user_text, user_id=user_id)
+        # Keep caller persona; swap only the harness SystemMessage for no-tools.
         ctx["system"] = SYSTEM_PROMPT_NO_TOOLS
         merged = {
             **ctx,

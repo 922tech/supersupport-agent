@@ -61,32 +61,49 @@ class HistoryPersistWorker:
             self._q.qsize(),
         )
 
+    def persist_sync(self, job: HistoryJob, *, refresh: bool = False) -> list[Any]:
+        """Append history rows on the caller thread; return saved messages.
+
+        Used at response finish so the final frame can include ``turn_id``.
+        When ``refresh=True`` (sync finish path), the last row is indexed with
+        refresh so immediate history list/search sees the new turn_id.
+        Checkpoint / LTM remain async elsewhere.
+        """
+        from harness.repos.history import HistoryMessage
+
+        if not job.rows:
+            return []
+        # Allocate contiguous turn_index once, then append without re-querying.
+        base = self._history.next_turn_index(job.session_id)
+        saved: list[HistoryMessage] = []
+        last = len(job.rows) - 1
+        for i, row in enumerate(job.rows):
+            msg = self._history.append(
+                job.session_id,
+                row.role,
+                row.content,
+                refresh=bool(refresh and i == last),
+                tool_name=row.tool_name,
+                tool_call_id=row.tool_call_id,
+                tool_calls_json=row.tool_calls_json,
+                turn_index=base + i,
+                user_id=job.user_id,
+            )
+            saved.append(msg)
+        logger.info(
+            "History sync done session=%s rows=%d",
+            job.session_id,
+            len(job.rows),
+        )
+        return saved
+
     def _loop(self) -> None:
         while True:
             job = self._q.get()
             try:
                 if job is None:
                     return
-                # Allocate contiguous turn_index once, then append without
-                # re-querying (and without refresh=True on the hot path).
-                base = self._history.next_turn_index(job.session_id)
-                for i, row in enumerate(job.rows):
-                    self._history.append(
-                        job.session_id,
-                        row.role,
-                        row.content,
-                        refresh=False,
-                        tool_name=row.tool_name,
-                        tool_call_id=row.tool_call_id,
-                        tool_calls_json=row.tool_calls_json,
-                        turn_index=base + i,
-                        user_id=job.user_id,
-                    )
-                logger.info(
-                    "History job done session=%s rows=%d",
-                    job.session_id,
-                    len(job.rows),
-                )
+                self.persist_sync(job)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("History worker failed: %s", exc)
             finally:

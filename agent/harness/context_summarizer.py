@@ -18,6 +18,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from harness.compress_templates import CompressTemplates
 from harness.config import Settings, get_settings
+from harness.observability import observe_context_summary
 from harness.prompts import (
     COMPRESS_FRESH,
     COMPRESS_HANDOFF,
@@ -73,12 +74,13 @@ class ContextSummarizer:
        keep on compress failure — never merged into a new summary.
     2. **Budget** (``note_budget``) — soft ``{summary_budget}`` for the aux
        model; the note is not hard-truncated by default.
-    3. **Fold** (``fold_middle``) — if middle fits in ``middle_n``, keep prior
-       F4. Else drop the oldest groups, **replace** F4 by summarizing the
-       full dropped set with the fresh prompt only, and keep ``middle_n``
-       live. ``compressed_through`` is the max dropped ``turn_index`` when
-       accepted (audit/resume). Exact amounts/limits/rules/names/ids belong
-       in the **session ledger**, not F4.
+    3. **Fold** (``fold_middle``) — pack middle turn-groups newest-first
+       until ``context_window_budget`` tokens; if all fit, keep prior F4.
+       Else drop the overflow (oldest), **replace** F4 by summarizing the
+       full dropped set with the fresh prompt only, and keep the packed
+       live groups. ``compressed_through`` is the max dropped ``turn_index``
+       when accepted (audit/resume). Exact amounts/limits/rules/names/ids
+       belong in the **session ledger**, not F4.
     4. **Summarize** (``summarize``) — stub large bodies → fresh + sections →
        timed aux LLM → accept/reject. Update/merge templates are unused on
        this path.
@@ -223,21 +225,28 @@ class ContextSummarizer:
 
     # --- fold middle window --------------------------------------------
 
+    @classmethod
+    def group_token_cost(cls, group: list[HistoryMessage]) -> int:
+        """Approx tokens for one live middle turn-group (stubbed bodies)."""
+        return TokenBudget.estimate(cls.extract_groups_text([group]))
+
     def fold_middle(
         self,
         middle_g: list[list[HistoryMessage]],
         *,
-        middle_n: int,
+        context_window_budget: int,
         prior: PriorCompressed,
         templates: CompressTemplates | None = None,
         policy: str = "",
         summarize=None,
+        session_id: str = "",
     ) -> MiddleFold:
         """Carry forward or single-shot replace F4 from dropped middle groups.
 
-        If the middle window fits in ``middle_n``, return the prior note
-        unchanged. Otherwise drop the oldest groups, summarize the **full**
-        dropped set with no prior merge, and keep ``middle_n`` live groups.
+        Pack middle groups newest→oldest while ``context_window_budget``
+        allows (each group is atomic). If everything fits, return the prior
+        note unchanged. Otherwise summarize the **full** dropped (oldest)
+        set with no prior merge and keep the packed live groups.
         ``summarize`` may be injected (tests); default is ``self.summarize``.
         """
         templates = templates or CompressTemplates()
@@ -246,15 +255,27 @@ class ContextSummarizer:
         prior_through = prior.through
         summarize_fn = summarize or self.summarize
 
-        if len(middle_g) <= middle_n:
+        token_budget = max(0, int(context_window_budget or 0))
+        kept_rev: list[list[HistoryMessage]] = []
+        used = 0
+        for group in reversed(middle_g):
+            cost = self.group_token_cost(group)
+            if kept_rev and used + cost > token_budget:
+                break
+            # Always keep at least the newest group when middle is non-empty,
+            # even if it alone exceeds the budget (groups are atomic).
+            kept_rev.append(group)
+            used += cost
+        kept = list(reversed(kept_rev))
+        drop_count = len(middle_g) - len(kept)
+        if drop_count <= 0:
             return MiddleFold(
                 compressed=prior_text,
                 compressed_through=prior_through,
                 middle_groups=middle_g,
             )
 
-        dropped = middle_g[: -middle_n]
-        kept = middle_g[-middle_n :]
+        dropped = middle_g[:drop_count]
         if not dropped:
             return MiddleFold(
                 compressed=prior_text,
@@ -262,6 +283,9 @@ class ContextSummarizer:
                 middle_groups=kept,
             )
 
+        from harness.runtime import emit_status
+
+        emit_status("Compressing earlier conversation…")
         note, advanced = summarize_fn(
             dropped,
             templates=templates,
@@ -269,6 +293,7 @@ class ContextSummarizer:
             prior_compressed="",  # single-shot: never merge prior into F4
             on_failure_keep=prior_text,  # timeout/reject must not wipe F4
             summary_budget=budget,
+            session_id=session_id,
         )
         compressed = (note or "").strip() if advanced else (prior_text or "")
         if advanced and not compressed:
@@ -384,6 +409,7 @@ class ContextSummarizer:
         on_failure_keep: str = "",
         summary_budget: int = 1200,
         prompt: str = "",
+        session_id: str = "",
     ) -> tuple[str, bool]:
         """Run the aux LLM on dropped groups and return ``(note, advanced)``.
 
@@ -431,16 +457,26 @@ class ContextSummarizer:
         def _invoke() -> str:
             from harness.llm import OpenRouterChatFactory
 
+            # Bound the HTTP client too — fut timeout alone cannot cancel the request.
             llm = OpenRouterChatFactory(self._settings).create(
                 model=self._settings.openrouter_ltm_model,
                 temperature=0.2,
+                timeout=float(COMPRESS_TIMEOUT_S),
             )
-            result = llm.invoke(
-                [
+            with observe_context_summary(session_id=session_id) as obs_cfg:
+                messages = [
                     SystemMessage(content=system),
                     HumanMessage(content=user_content),
                 ]
-            )
+                if obs_cfg:
+                    try:
+                        result = llm.invoke(messages, config=obs_cfg)
+                    except TypeError as exc:
+                        if "unexpected keyword argument 'config'" not in str(exc):
+                            raise
+                        result = llm.invoke(messages)
+                else:
+                    result = llm.invoke(messages)
             content = getattr(result, "content", "") or ""
             if isinstance(content, list):
                 content = "".join(
@@ -449,10 +485,12 @@ class ContextSummarizer:
                 )
             return str(content).strip()
 
+        # Do not use `with ThreadPoolExecutor`: on timeout its __exit__ calls
+        # shutdown(wait=True) and blocks until the hung LLM finishes (~30s+).
+        pool = ThreadPoolExecutor(max_workers=1)
         try:
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                fut = pool.submit(_invoke)
-                text_out = fut.result(timeout=COMPRESS_TIMEOUT_S)
+            fut = pool.submit(_invoke)
+            text_out = fut.result(timeout=COMPRESS_TIMEOUT_S)
             if self.accept_summary(text_out):
                 return self.strip_think(text_out), True
             logger.warning(
@@ -467,6 +505,8 @@ class ContextSummarizer:
             logger.exception(
                 "middle compression LLM failed; keeping prior or extractive"
             )
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         keep = (on_failure_keep or prior or "").strip()
         if keep:

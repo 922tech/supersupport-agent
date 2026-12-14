@@ -7,6 +7,8 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping, Sequence
 
+from harness.bridge import BridgesConfig
+from harness.llm import TurnLlmConfig
 from harness.config import get_settings
 from harness.enums import MCP_TOOLS_ALL, ApprovalMode
 from harness.i18n import normalize_locale
@@ -123,6 +125,16 @@ class TurnScope:
     memory_enabled: bool = True
     # From session config: LTM fetch + enqueue.
     ltm_enabled: bool = True
+    # Resolved external reasoning bindings for this turn (inactive = no-op).
+    bridges: BridgesConfig = field(default_factory=BridgesConfig)
+    # When False, skip before/after turn hooks (and pre_turn bridge).
+    hooks_enabled: bool = True
+    # ReAct recursion_limit for this turn; None → resolve from session/server.
+    max_turns: int | None = None
+    # Ephemeral OpenAI-compatible model override for this turn (secret not persisted).
+    llm: TurnLlmConfig | None = None
+    # Caller persona / product system prompt for this turn (second SystemMessage).
+    system_prompt: str = ""
 
     def normalized(self) -> TurnScope:
         return TurnScope(
@@ -143,6 +155,15 @@ class TurnScope:
             },
             memory_enabled=bool(self.memory_enabled),
             ltm_enabled=bool(self.ltm_enabled),
+            bridges=BridgesConfig.from_mapping(self.bridges),
+            hooks_enabled=bool(self.hooks_enabled),
+            max_turns=self.max_turns,
+            llm=(
+                None
+                if self.llm is None
+                else TurnLlmConfig.from_mapping(self.llm)
+            ),
+            system_prompt=(self.system_prompt or "").strip(),
         )
 
     def allows_all_mcp_tools(self) -> bool:
@@ -168,6 +189,91 @@ class TurnScope:
         if star is not None:
             return MCP_TOOLS_ALL in star or tool in star
         return False
+
+
+
+
+@dataclass
+class BridgeHistoryEntry:
+    """Opted-in bridge final to flush once at commit_turn."""
+
+    content: str
+    phase: str = "post_draft"
+    round: int = 1
+
+
+@dataclass
+class TurnBridgeRuntime:
+    """Mutable per-turn bridge scratch (TurnScope itself is frozen)."""
+
+    history_rows: list[BridgeHistoryEntry] = field(default_factory=list)
+    bridge_handle: Any | None = None
+    floors: dict[str, Any] | None = None
+    context_prepared: bool = False
+    pre_turn_ran: bool = False
+    aborted: bool = False
+
+
+current_turn_bridge_runtime: ContextVar[TurnBridgeRuntime | None] = ContextVar(
+    "current_turn_bridge_runtime", default=None
+)
+
+
+def get_turn_bridge_runtime() -> TurnBridgeRuntime | None:
+    return current_turn_bridge_runtime.get()
+
+
+def bind_turn_bridge_runtime(runtime: TurnBridgeRuntime | None) -> Token:
+    return current_turn_bridge_runtime.set(runtime)
+
+
+def reset_turn_bridge_runtime(token: Token) -> None:
+    current_turn_bridge_runtime.reset(token)
+
+
+def append_bridge_history(
+    content: str,
+    *,
+    phase: str = "post_draft",
+    round: int = 1,
+) -> None:
+    """Append an opted-in bridge history row for later commit_turn flush."""
+    text_c = (content or "").strip()
+    if not text_c:
+        return
+    rt = current_turn_bridge_runtime.get()
+    if rt is None:
+        return
+    rt.history_rows.append(
+        BridgeHistoryEntry(content=text_c, phase=phase, round=int(round or 1))
+    )
+
+
+def set_bridge_handle(handle: Any | None) -> None:
+    rt = current_turn_bridge_runtime.get()
+    if rt is None:
+        return
+    rt.bridge_handle = handle
+
+
+def clear_bridge_handle() -> None:
+    rt = current_turn_bridge_runtime.get()
+    if rt is None:
+        return
+    rt.bridge_handle = None
+
+
+def stop_active_bridge() -> None:
+    """Abort in-flight canvas child if any (local stop / stub)."""
+    from harness.clients import get_agent_bridge
+
+    rt = current_turn_bridge_runtime.get()
+    handle = None if rt is None else rt.bridge_handle
+    try:
+        get_agent_bridge().stop(handle)
+    except Exception:  # noqa: BLE001
+        logger = __import__("logging").getLogger(__name__)
+        logger.exception("stop_active_bridge failed")
 
 
 current_turn_scope: ContextVar[TurnScope | None] = ContextVar(
@@ -239,6 +345,11 @@ def make_turn_scope(
     mcp_servers: Mapping[str, str] | None = None,
     memory_enabled: bool = True,
     ltm_enabled: bool = True,
+    bridges: BridgesConfig | Mapping[str, Any] | None = None,
+    hooks_enabled: bool = True,
+    max_turns: int | None = None,
+    llm: TurnLlmConfig | Mapping[str, Any] | None = None,
+    system_prompt: str | None = None,
 ) -> TurnScope:
     settings = get_settings()
     mode = (
@@ -255,6 +366,11 @@ def make_turn_scope(
         mcp_servers=dict(mcp_servers or {}),
         memory_enabled=bool(memory_enabled),
         ltm_enabled=bool(ltm_enabled),
+        bridges=BridgesConfig.from_mapping(bridges),
+        hooks_enabled=bool(hooks_enabled),
+        max_turns=max_turns,
+        llm=TurnLlmConfig.from_mapping(llm),
+        system_prompt=(system_prompt or "").strip(),
     ).normalized()
 
 
@@ -262,8 +378,10 @@ def make_turn_scope(
 def bind_turn_scope(scope: TurnScope) -> Iterator[TurnScope]:
     """Bind TurnScope for this task; also mirrors session/user onto legacy ContextVars."""
     scope = scope.normalized()
+    runtime = TurnBridgeRuntime()
     tokens: list[tuple[ContextVar, Token]] = [
         (current_turn_scope, current_turn_scope.set(scope)),
+        (current_turn_bridge_runtime, current_turn_bridge_runtime.set(runtime)),
         (current_session_id, current_session_id.set(scope.session_id)),
         (current_user_id, current_user_id.set(scope.user_id)),
     ]

@@ -204,3 +204,184 @@ def test_api_turn_and_stream_include_usage(monkeypatch):
     assert usage_events[-1]["output_tokens"] == 2
     assert finals
     assert finals[-1]["total_tokens"] == 10
+
+
+def test_parse_cost_from_gateway_usage():
+    from harness.usage import parse_cost_from_message
+
+    msg = SimpleNamespace(
+        usage_metadata=None,
+        response_metadata={
+            "token_usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 4,
+                "total_tokens": 14,
+                "cost": 0.00021,
+                "cost_details": {"upstream_inference_cost": 0.0002},
+            }
+        },
+    )
+    cost, entry = parse_cost_from_message(msg)
+    assert abs(cost - 0.00021) < 1e-9
+    assert entry is not None
+    assert entry["cost"] == 0.00021
+
+
+def test_final_includes_turn_id_and_cost(monkeypatch):
+    from api import main as api_main
+    import harness.turn as turn_mod
+    from harness.usage import record_and_emit_usage
+
+    hs = _session()
+    hs.create_session(session_id="usage-final-meta", system_prompt="hi")
+    graph = FakeSupportAgentGraph()
+    original = graph.run
+
+    def run_with_usage(*args, **kwargs):
+        record_and_emit_usage(
+            input_tokens=3,
+            output_tokens=1,
+            context_used=100,
+            context_budget=1000,
+            cost=0.0015,
+            cost_entry={"cost": 0.0015, "prompt_tokens": 3, "completion_tokens": 1},
+        )
+        return original(*args, **kwargs)
+
+    graph.run = run_with_usage  # type: ignore[method-assign]
+    ts = TurnService(session=hs, graph=graph)
+    monkeypatch.setattr(turn_mod, "_service", ts)
+    monkeypatch.setattr(turn_mod, "get_turn_service", lambda: ts)
+    monkeypatch.setattr(api_main, "get_turn_service", lambda: ts)
+    monkeypatch.setattr(api_main, "handle_turn", turn_mod.handle_turn)
+
+    client = TestClient(api_main.app)
+    turn = client.post(
+        "/v1/turn",
+        json={
+            "text": "hi",
+            "session_id": "usage-final-meta",
+            "user_id": "u",
+            "speak": False,
+        },
+    )
+    assert turn.status_code == 200, turn.text
+    body = turn.json()
+    assert body.get("turn_id"), body
+    assert abs(float(body.get("cost") or 0) - 0.0015) < 1e-9
+    assert body.get("cost_breakdown")
+    assert body["context_used"] == 100
+    assert body["context_budget"] == 1000
+    # History already persisted synchronously with that assistant turn_id.
+    got = hs.history.get_by_id("usage-final-meta", body["turn_id"])
+    assert got is not None
+    assert got.role == "assistant"
+
+    stream = client.post(
+        "/v1/turn/stream",
+        json={
+            "text": "again",
+            "session_id": "usage-final-meta",
+            "user_id": "u",
+            "speak": False,
+        },
+    )
+    assert stream.status_code == 200, stream.text
+    events = [json.loads(ln) for ln in stream.text.splitlines() if ln.strip()]
+    finals = [e for e in events if e.get("type") == StreamEventType.FINAL]
+    assert finals
+    final = finals[-1]
+    assert final.get("turn_id"), final
+    assert abs(float(final.get("cost") or 0) - 0.0015) < 1e-9
+    assert final.get("cost_breakdown")
+    assert final["context_used"] == 100
+
+
+
+def test_stream_usage_metadata_plus_response_cost():
+    """Stream chunks often split tokens (usage_metadata) from gateway cost (response_metadata)."""
+    from harness.usage import parse_cost_from_message
+
+    msg = SimpleNamespace(
+        usage_metadata={"input_tokens": 12, "output_tokens": 3, "total_tokens": 15},
+        response_metadata={
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 3,
+                "total_tokens": 15,
+                "cost": 0.0015,
+                "cost_details": {"total_cost": 0.0015},
+            },
+            "cost": 0.0015,
+        },
+    )
+    cost, blob = parse_cost_from_message(msg)
+    assert abs(cost - 0.0015) < 1e-9
+    assert blob and blob.get("cost") == 0.0015
+
+
+def test_cost_shapes_do_not_break():
+    """Weird / missing provider cost shapes must not raise or poison metering."""
+    from harness.usage import parse_cost_from_message, record_and_emit_usage, bind_turn_usage, reset_turn_usage
+
+    # No cost (typical OpenAI) → ignored for cost_breakdown
+    openaiish = SimpleNamespace(
+        usage_metadata={"input_tokens": 5, "output_tokens": 2},
+        response_metadata={},
+    )
+    assert parse_cost_from_message(openaiish) == (0.0, None)
+
+    # Nested cost_details (OpenRouter-ish)
+    nested = SimpleNamespace(
+        usage_metadata=None,
+        response_metadata={
+            "usage": {
+                "prompt_tokens": 1,
+                "completion_tokens": 1,
+                "cost_details": {"total_cost": "0.0003"},
+            }
+        },
+    )
+    cost, entry = parse_cost_from_message(nested)
+    assert abs(cost - 0.0003) < 1e-9
+    assert isinstance(entry, dict)
+
+    # Dict cost object
+    dict_cost = SimpleNamespace(
+        usage_metadata=None,
+        response_metadata={"token_usage": {"cost": {"amount": 0.01, "currency": "USD"}}},
+    )
+    cost, entry = parse_cost_from_message(dict_cost)
+    assert abs(cost - 0.01) < 1e-9
+    assert entry is not None
+
+    # Garbage cost must not raise and must not invent a numeric cost
+    garbage = SimpleNamespace(
+        usage_metadata=None,
+        response_metadata={"usage": {"cost": object(), "prompt_tokens": 3}},
+    )
+    cost, entry = parse_cost_from_message(garbage)
+    assert cost == 0.0
+    assert entry is not None  # cost key present → breakdown kept, JSON-safe
+
+    # Metering path stays alive with bad cost_entry type
+    from harness.runtime import usage_emitter
+
+    events: list[dict] = []
+    token = usage_emitter.set(lambda p: events.append(p))
+    meter_tok = bind_turn_usage(TurnUsageMeter())
+    try:
+        snap = record_and_emit_usage(
+            input_tokens=4,
+            output_tokens=1,
+            cost="nope",
+            cost_entry=["not", "a", "dict"],  # type: ignore[arg-type]
+        )
+        assert snap is not None
+        assert snap.input_tokens == 4
+        assert snap.output_tokens == 1
+        assert snap.cost == 0.0
+        assert snap.cost_breakdown == []
+    finally:
+        reset_turn_usage(meter_tok)
+        usage_emitter.reset(token)

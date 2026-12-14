@@ -21,6 +21,7 @@ class CheckpointStatus(StrEnum):
     AWAITING_CONFIRMATION = "awaiting_confirmation"
     SUPERSEDED = "superseded"
     RUNNING = "running"
+    CANCELLED = "cancelled"
 
 
 class StreamEventType(StrEnum):
@@ -40,3 +41,4 @@ class StreamEventType(StrEnum):
     PAUSED = "paused"
     FINAL = "final"
     ERROR = "error"
+    CANCELLED = "cancelled"

@@ -146,6 +146,20 @@ class HarnessApi:
             body["session_id"] = session_id
         return self._client.put("/v1/memory", json=body)
 
+    def search_history(
+        self,
+        session_id: str,
+        q: str,
+        *,
+        top_k: int = 5,
+    ) -> dict[str, Any]:
+        r = self._client.get(
+            f"/v1/sessions/{session_id}/history/search",
+            params={"q": q, "top_k": top_k},
+        )
+        r.raise_for_status()
+        return r.json()
+
     def get_history(
         self,
         session_id: str,

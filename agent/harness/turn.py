@@ -10,8 +10,19 @@ from typing import Any
 
 from langchain_core.messages import ToolMessage, messages_from_dict
 
-from harness.config import MAX_VISIBLE_MESSAGES, get_settings
+from harness.bridge import (
+    BridgeInput,
+    BridgeOutput,
+    BridgeRunHandle,
+    feedback_as_system_text,
+    history_content_from_output,
+    pack_bridge_context,
+    resolve_bridges,
+)
+from harness.clients import get_agent_bridge
+from harness.config import DEFAULT_MAX_TURNS, MAX_VISIBLE_MESSAGES, get_settings
 from harness.enums import ApprovalMode, CheckpointStatus
+from harness.turn_cancel import TurnCancelled, bind_turn_cancel
 from harness.graph import SupportAgentGraph
 from harness.hitl import PendingConfirmation, ResumeClaim
 from harness.i18n import t
@@ -47,10 +58,32 @@ from harness.runtime import (
     usage_emitter,
     tts_enabled,
 )
+from harness.idempotency import (
+    IdempotencyConflictError,
+    TurnIdempotencyClaim,
+    TurnInProgressError,
+    normalize_idempotency_key,
+    request_hash as idem_request_hash,
+)
+from harness.attachments import (
+    TurnAttachment,
+    merge_user_text_with_attachments,
+    normalize_attachments,
+)
+from harness.history_worker import HistoryRow
 from harness.session import HarnessSession, get_harness_session
-from harness.turn_scope import bind_turn_scope, make_turn_scope
+from harness.turn_scope import (
+    bind_turn_scope,
+    clear_bridge_handle,
+    get_turn_bridge_runtime,
+    make_turn_scope,
+    set_bridge_handle,
+    stop_active_bridge,
+    append_bridge_history,
+)
 from harness.hooks import (
     BeforeTurnPatch,
+    HookMessage,
     NoopTurnHooks,
     TurnHookArgs,
     TurnHooks,
@@ -72,12 +105,15 @@ class TurnResult:
     pending: dict[str, Any] = field(default_factory=dict)
     timed_out: bool = False
     timeout_message: str = ""
+    turn_id: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
     context_used: int = 0
     context_budget: int = 0
     fill: float = 0.0
+    cost: float = 0.0
+    cost_breakdown: list[dict[str, Any]] = field(default_factory=list)
 
 
 
@@ -92,6 +128,8 @@ def _apply_usage(result: TurnResult) -> TurnResult:
     result.context_used = snap.context_used
     result.context_budget = snap.context_budget
     result.fill = snap.fill
+    result.cost = float(snap.cost or 0.0)
+    result.cost_breakdown = list(snap.cost_breakdown or [])
     return result
 
 
@@ -165,6 +203,247 @@ class TurnService:
         )
 
 
+    def _prepare_bridge_context(
+        self, session_id: str, user_text: str, *, user_id: str = ""
+    ) -> None:
+        """Build floors once so packer + agent share the same history load."""
+        rt = get_turn_bridge_runtime()
+        if rt is None or rt.context_prepared:
+            return
+        ctx = getattr(self._graph, "_context", None)
+        if ctx is None or not hasattr(ctx, "build"):
+            return
+        floors = ctx.build(session_id, user_text, user_id=user_id)
+        rt.floors = dict(floors)
+        rt.context_prepared = True
+
+    @staticmethod
+    def _bridge_extra_history_rows() -> list[HistoryRow]:
+        rt = get_turn_bridge_runtime()
+        if rt is None or not rt.history_rows:
+            return []
+        return [
+            HistoryRow(role="system", content=entry.content, tool_name="bridge")
+            for entry in rt.history_rows
+            if (entry.content or "").strip()
+        ]
+
+    def _run_pre_turn_bridge(
+        self,
+        *,
+        scope,
+        user_text: str,
+        patch: BeforeTurnPatch,
+    ) -> tuple[BeforeTurnPatch, str | None]:
+        """Run pre_turn canvas once. Returns (patch, abort_reply_or_None)."""
+        binding = scope.bridges.pre_turn
+        if not (scope.hooks_enabled and binding.is_active()):
+            return patch, None
+
+        self._prepare_bridge_context(
+            scope.session_id, user_text, user_id=scope.user_id
+        )
+        ctx = getattr(self._graph, "_context", None)
+        structured = (
+            ctx.structured_turns(scope.session_id)
+            if ctx is not None and hasattr(ctx, "structured_turns")
+            else []
+        )
+        packed = pack_bridge_context(
+            structured_turns=structured,
+            n_last_turns=binding.context.n_last_turns,
+            include=binding.context.include,
+            in_turn_messages=None,
+        )
+        bridge_input = BridgeInput(
+            round=1,
+            max_rounds=1,
+            phase="pre_turn",
+            session_id=scope.session_id,
+            user_text=user_text,
+            draft="",
+            context={
+                "n_last_turns": binding.context.n_last_turns,
+                "include": list(binding.context.include),
+                "messages": packed,
+            },
+        )
+
+        def _on_event(ev: dict[str, Any]) -> None:
+            from harness.runtime import emit_status
+
+            msg = ""
+            if isinstance(ev, dict):
+                msg = str(ev.get("content") or ev.get("message") or "").strip()
+            if msg:
+                emit_status(msg)
+
+        handle = BridgeRunHandle(
+            agent_id=binding.canvas_id,
+            session_id=scope.session_id,
+            phase="pre_turn",
+            round=1,
+            execution=binding.execution,
+        )
+        set_bridge_handle(handle)
+        try:
+            out: BridgeOutput = get_agent_bridge().run(
+                binding.canvas_id,
+                bridge_input,
+                stream=True,
+                on_event=_on_event,
+                execution=binding.execution,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("pre_turn bridge failed; continuing")
+            return patch, None
+        finally:
+            clear_bridge_handle()
+
+        rt = get_turn_bridge_runtime()
+        if rt is not None:
+            rt.pre_turn_ran = True
+            if out.workflow_run_id:
+                # keep id visible for callers inspecting runtime; graph state later
+                pass
+
+        if out.persist_history:
+            append_bridge_history(
+                history_content_from_output(out),
+                phase="pre_turn",
+                round=1,
+            )
+
+        # Errors / invalid already mapped to approved=True by client/parser.
+        if out.approved:
+            note = feedback_as_system_text(out.feedback)
+            if note:
+                patch.messages = list(patch.messages or []) + [
+                    HookMessage(role="system", content=note)
+                ]
+            return patch, None
+
+        note = feedback_as_system_text(out.feedback)
+        if note:
+            patch.messages = list(patch.messages or []) + [
+                HookMessage(role="system", content=note)
+            ]
+            if not (patch.system_append or "").strip():
+                patch.system_append = note
+
+        if binding.on_reject == "abort_turn":
+            stop_active_bridge()
+            if rt is not None:
+                rt.aborted = True
+            return patch, t("bridge_abort_turn", scope.locale)
+        return patch, None
+
+
+
+    @staticmethod
+    def _safe_claim_float(raw: Any) -> float:
+        try:
+            val = float(raw or 0.0)
+            if val != val:
+                return 0.0
+            return val
+        except (TypeError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _turn_result_from_claim_response(
+
+        payload: dict[str, Any], *, session_id: str
+    ) -> TurnResult:
+        status_raw = str(payload.get("status") or CheckpointStatus.COMPLETE)
+        try:
+            status = CheckpointStatus(status_raw)
+        except Exception:  # noqa: BLE001
+            status = CheckpointStatus.COMPLETE
+        breakdown = payload.get("cost_breakdown") or []
+        if not isinstance(breakdown, list):
+            breakdown = []
+        return TurnResult(
+            reply=str(payload.get("reply") or ""),
+            session_id=str(payload.get("session_id") or session_id),
+            status=status,
+            confirmation_id=str(payload.get("confirmation_id") or ""),
+            pending=dict(payload.get("pending") or {}),
+            turn_id=str(payload.get("turn_id") or ""),
+            input_tokens=int(payload.get("input_tokens") or 0),
+            output_tokens=int(payload.get("output_tokens") or 0),
+            total_tokens=int(payload.get("total_tokens") or 0),
+            context_used=int(payload.get("context_used") or 0),
+            context_budget=int(payload.get("context_budget") or 0),
+            fill=float(payload.get("fill") or 0.0),
+            cost=TurnService._safe_claim_float(payload.get("cost")),
+            cost_breakdown=[dict(x) for x in breakdown if isinstance(x, dict)],
+        )
+
+    @staticmethod
+    def _turn_result_to_claim_response(result: TurnResult) -> dict[str, Any]:
+        return {
+            "reply": result.reply,
+            "session_id": result.session_id,
+            "status": str(result.status),
+            "confirmation_id": result.confirmation_id or "",
+            "pending": dict(result.pending or {}),
+            "turn_id": result.turn_id or "",
+            "input_tokens": int(result.input_tokens or 0),
+            "output_tokens": int(result.output_tokens or 0),
+            "total_tokens": int(result.total_tokens or 0),
+            "context_used": int(result.context_used or 0),
+            "context_budget": int(result.context_budget or 0),
+            "fill": float(result.fill or 0.0),
+            "cost": TurnService._safe_claim_float(result.cost),
+            "cost_breakdown": list(result.cost_breakdown or []),
+        }
+
+    def _claim_or_replay_turn(
+        self,
+        *,
+        session_id: str,
+        idempotency_key: str,
+        req_hash: str,
+    ) -> TurnResult | None:
+        """Begin claim or return replay / raise conflict|in_progress.
+
+        Returns None when this caller owns a fresh (or refreshed) in_flight claim.
+        """
+        key = normalize_idempotency_key(idempotency_key)
+        if not key:
+            return None
+        sid = (session_id or "").strip()
+        claim = TurnIdempotencyClaim.begin(
+            session_id=sid, key=key, request_hash=req_hash
+        )
+        won = self._session.try_begin_turn_claim(claim)
+        if won:
+            return None
+
+        existing = self._session.get_turn_claim(sid, key)
+        if existing is None:
+            # Rare race: conflict without readable doc — treat as in progress.
+            raise TurnInProgressError(sid, key)
+
+        if existing.request_hash and existing.request_hash != req_hash:
+            raise IdempotencyConflictError(sid, key)
+
+        if existing.status == "complete":
+            return self._turn_result_from_claim_response(
+                existing.response, session_id=sid
+            )
+
+        ttl = float(getattr(self._settings, "resume_claim_ttl_seconds", 300) or 300)
+        if existing.status == "in_flight" and not existing.is_expired(ttl):
+            raise TurnInProgressError(sid, key)
+
+        # Expired in_flight: take over and re-run (documented rare window).
+        self._session.refresh_turn_claim_in_flight(
+            sid, key, request_hash=req_hash
+        )
+        return None
+
     def handle(
         self,
         text: str,
@@ -178,6 +457,12 @@ class TurnService:
         interrupted: bool = False,
         speak: bool = True,
         max_turns: int | None = None,
+        bridges: Any | None = None,
+        hooks_enabled: bool | None = None,
+        llm: Any | None = None,
+        system_prompt: str | None = None,
+        attachments: list[TurnAttachment] | list[dict[str, Any]] | None = None,
+        idempotency_key: str | None = None,
         on_status: StatusEmitter | None = None,
         on_token: TokenEmitter | None = None,
         on_token_clear: ClearEmitter | None = None,
@@ -190,14 +475,56 @@ class TurnService:
         on_confirmation: Callable[[dict[str, Any]], None] | None = None,
     ) -> TurnResult:
         sid = (session_id or "").strip() or str(uuid.uuid4())
-        user_text = (text or "").strip()
+        turn_attachments = normalize_attachments(attachments)
+        user_text = merge_user_text_with_attachments(text, turn_attachments)
         if not user_text:
             return _apply_usage(TurnResult(
                 reply=t("empty_utterance", locale),
                 session_id=sid,
             ))
 
+        idem_key = normalize_idempotency_key(idempotency_key)
+        req_hash = ""
+        if idem_key:
+            req_hash = idem_request_hash(
+                text=text or "",
+                attachments=[
+                    a.to_public_dict() if hasattr(a, "to_public_dict") else a
+                    for a in turn_attachments
+                ],
+                mcp_tools=mcp_tools,
+                bridges=bridges,
+                hooks_enabled=hooks_enabled,
+                max_turns=max_turns,
+                approval_mode=approval_mode,
+                locale=locale,
+                interrupted=interrupted,
+                user_id=user_id or "",
+            )
+            replay = self._claim_or_replay_turn(
+                session_id=sid,
+                idempotency_key=idem_key,
+                req_hash=req_hash,
+            )
+            if replay is not None:
+                return _apply_usage(replay)
+
         cfg = self._session.get_session_config(sid)
+        effective_bridges = resolve_bridges(
+            None,
+            None if cfg is None else cfg.bridges,
+            bridges,
+        )
+        if hooks_enabled is None:
+            hooks_on = True if cfg is None else bool(cfg.hooks_enabled)
+        else:
+            hooks_on = bool(hooks_enabled)
+        if max_turns is not None:
+            turns_cap: int | None = int(max_turns)
+        elif cfg is not None and int(cfg.max_turns or 0) > 0:
+            turns_cap = int(cfg.max_turns)
+        else:
+            turns_cap = int(DEFAULT_MAX_TURNS)
         scope = make_turn_scope(
             session_id=sid,
             user_id=user_id or "",
@@ -208,6 +535,11 @@ class TurnService:
             mcp_servers=self._session.get_mcp_servers(sid),
             memory_enabled=True if cfg is None else bool(cfg.memory_enabled),
             ltm_enabled=True if cfg is None else bool(cfg.ltm_enabled),
+            bridges=effective_bridges,
+            hooks_enabled=hooks_on,
+            max_turns=turns_cap,
+            llm=llm,
+            system_prompt=system_prompt,
         )
         status_token = status_emitter.set(on_status)
         tok_token = token_emitter.set(on_token)
@@ -226,14 +558,17 @@ class TurnService:
             user_id=scope.user_id,
             user_text=user_text,
         )
-        patch = run_before_turn(self._hooks, hook_args)
-        if patch.user_text is not None:
-            user_text = (patch.user_text or "").strip() or user_text
-            hook_args = TurnHookArgs(
-                session_id=sid,
-                user_id=scope.user_id,
-                user_text=user_text,
-            )
+        if scope.hooks_enabled:
+            patch = run_before_turn(self._hooks, hook_args)
+            if patch.user_text is not None:
+                user_text = (patch.user_text or "").strip() or user_text
+                hook_args = TurnHookArgs(
+                    session_id=sid,
+                    user_id=scope.user_id,
+                    user_text=user_text,
+                )
+        else:
+            patch = BeforeTurnPatch()
         patch_token = bind_active_patch(patch)
         try:
             with bind_turn_scope(scope):
@@ -254,9 +589,100 @@ class TurnService:
                         "user+assistant messages); start a new session"
                     )
 
-                reply, turn_out = self._graph.run(
-                    sid, user_text, user_id=scope.user_id, max_turns=max_turns
+                # Prep floors once when any bridge needs packed context.
+                if scope.bridges.any_active():
+                    self._prepare_bridge_context(
+                        sid, user_text, user_id=scope.user_id
+                    )
+
+                patch, abort_reply = self._run_pre_turn_bridge(
+                    scope=scope,
+                    user_text=user_text,
+                    patch=patch,
                 )
+                # Re-bind patch after pre_turn may have extended it.
+                reset_active_patch(patch_token)
+                patch_token = bind_active_patch(patch)
+
+                if abort_reply is not None:
+                    # Opted-in bridge rows only flush if we commit; abort commits notice.
+                    turn_id = self._session.commit_turn(
+                        sid,
+                        user_id=scope.user_id,
+                        user_text=user_text,
+                        assistant_text=abort_reply,
+                        messages=[],
+                        reply=abort_reply,
+                        turn_out={
+                            "reply": abort_reply,
+                            "messages": [],
+                            "mcp_tools": {
+                                k: list(v) for k, v in scope.mcp_tools.items()
+                            },
+                            "mcp_auth": bool(scope.mcp_headers),
+                        },
+                        interrupted=interrupted,
+                        extra_history_rows=self._bridge_extra_history_rows(),
+                    )
+                    result = TurnResult(
+                        reply=abort_reply, session_id=sid, turn_id=turn_id or ""
+                    )
+                    if scope.hooks_enabled:
+                        run_after_turn(self._hooks, hook_args, result)
+                    result = _apply_usage(result)
+                    if idem_key:
+                        self._session.complete_turn_claim(
+                            sid,
+                            idem_key,
+                            request_hash=req_hash,
+                            response=self._turn_result_to_claim_response(result),
+                        )
+                    return result
+
+                try:
+                    with bind_turn_cancel(sid):
+                        reply, turn_out = self._graph.run(
+                            sid,
+                            user_text,
+                            user_id=scope.user_id,
+                            max_turns=scope.max_turns,
+                        )
+                except TurnCancelled:
+                    stop_active_bridge()
+                    from harness.runtime import emit_token_clear
+
+                    emit_token_clear()
+                    turn_id = self._session.commit_turn(
+                        sid,
+                        user_id=scope.user_id,
+                        user_text=user_text,
+                        assistant_text="",
+                        tool_rows=[],
+                        reply="",
+                        turn_out=None,
+                        interrupted=True,
+                        extra_history_rows=self._bridge_extra_history_rows(),
+                    )
+                    result = TurnResult(
+                        reply="",
+                        session_id=sid,
+                        status=CheckpointStatus.CANCELLED,
+                        turn_id=turn_id or "",
+                    )
+                    if scope.hooks_enabled:
+                        run_after_turn(self._hooks, hook_args, result)
+                    result = _apply_usage(result)
+                    if idem_key:
+                        self._session.complete_turn_claim(
+                            sid,
+                            idem_key,
+                            request_hash=req_hash,
+                            response=self._turn_result_to_claim_response(result),
+                        )
+                    return result
+                except Exception:
+                    stop_active_bridge()
+                    raise
                 turn_out = {
                     **turn_out,
                     "mcp_tools": {k: list(v) for k, v in scope.mcp_tools.items()},
@@ -271,10 +697,19 @@ class TurnService:
                     on_confirmation=on_confirmation,
                 )
                 if paused is not None:
-                    run_after_turn(self._hooks, hook_args, paused)
-                    return _apply_usage(paused)
+                    if scope.hooks_enabled:
+                        run_after_turn(self._hooks, hook_args, paused)
+                    paused = _apply_usage(paused)
+                    if idem_key:
+                        self._session.complete_turn_claim(
+                            sid,
+                            idem_key,
+                            request_hash=req_hash,
+                            response=self._turn_result_to_claim_response(paused),
+                        )
+                    return paused
 
-                self._session.commit_turn(
+                turn_id = self._session.commit_turn(
                     sid,
                     user_id=scope.user_id,
                     user_text=user_text,
@@ -283,11 +718,24 @@ class TurnService:
                     reply=reply or "",
                     turn_out=turn_out,
                     interrupted=interrupted,
+                    extra_history_rows=self._bridge_extra_history_rows(),
                 )
-                result = TurnResult(reply=reply or "", session_id=sid)
-                run_after_turn(self._hooks, hook_args, result)
-                return _apply_usage(result)
+                result = TurnResult(
+                    reply=reply or "", session_id=sid, turn_id=turn_id or ""
+                )
+                if scope.hooks_enabled:
+                    run_after_turn(self._hooks, hook_args, result)
+                result = _apply_usage(result)
+                if idem_key:
+                    self._session.complete_turn_claim(
+                        sid,
+                        idem_key,
+                        request_hash=req_hash,
+                        response=self._turn_result_to_claim_response(result),
+                    )
+                return result
         finally:
+            stop_active_bridge()
             reset_active_patch(patch_token)
             tts_enabled.reset(speak_token)
             audio_abort_emitter.reset(aabort)
@@ -384,6 +832,7 @@ class TurnService:
         mcp_headers: dict[str, str] | None = None,
         arguments: dict[str, Any] | None = None,
         speak: bool = True,
+        llm: Any | None = None,
         on_status: StatusEmitter | None = None,
         on_token: TokenEmitter | None = None,
         on_token_clear: ClearEmitter | None = None,
@@ -492,6 +941,7 @@ class TurnService:
                     tool_out=timeout_payload,
                     mcp_headers=mcp_headers,
                     speak=speak,
+                    llm=llm,
                     timed_out=True,
                     timeout_message=str(timeout_msg),
                     on_status=on_status,
@@ -544,6 +994,7 @@ class TurnService:
             tool_out=tool_out,
             mcp_headers=mcp_headers,
             speak=speak,
+                    llm=llm,
             timed_out=False,
             timeout_message="",
             on_status=on_status,
@@ -569,6 +1020,7 @@ class TurnService:
         speak: bool,
         timed_out: bool,
         timeout_message: str,
+        llm: Any | None = None,
         on_status: StatusEmitter | None,
         on_token: TokenEmitter | None,
         on_token_clear: ClearEmitter | None,
@@ -593,6 +1045,14 @@ class TurnService:
             mcp_servers=self._session.get_mcp_servers(sid),
             memory_enabled=True if cfg is None else bool(cfg.memory_enabled),
             ltm_enabled=True if cfg is None else bool(cfg.ltm_enabled),
+            bridges=None if cfg is None else cfg.bridges,
+            hooks_enabled=True if cfg is None else bool(cfg.hooks_enabled),
+            max_turns=(
+                int(cfg.max_turns)
+                if cfg is not None and int(cfg.max_turns or 0) > 0
+                else None
+            ),
+            llm=llm,
         )
 
         status_token = status_emitter.set(on_status)
@@ -618,10 +1078,13 @@ class TurnService:
                     except Exception:  # noqa: BLE001
                         logger.exception("on_status timed_out notify failed")
 
+                from harness.tool_call_ids import normalize_tool_call_id
+
                 tool_message = ToolMessage(
                     content=tool_out,
-                    tool_call_id=pending.tool_call_id
-                    or pending.call_id
+                    tool_call_id=normalize_tool_call_id(
+                        pending.tool_call_id or pending.call_id or "unknown"
+                    )
                     or "unknown",
                     name="call_mcp_tool",
                 )
@@ -669,7 +1132,7 @@ class TurnService:
                 if paused is not None:
                     return _apply_usage(paused)
 
-                self._session.commit_turn(
+                turn_id = self._session.commit_turn(
                     sid,
                     user_id=scope.user_id,
                     user_text=user_text,
@@ -677,6 +1140,7 @@ class TurnService:
                     messages=turn_out.get("messages") or [],
                     reply=reply or "",
                     turn_out=turn_out,
+                    extra_history_rows=self._bridge_extra_history_rows(),
                 )
                 self._session.resolve_confirmation_checkpoint(
                     sid,
@@ -691,6 +1155,7 @@ class TurnService:
                 confirmation_id=cid,
                 timed_out=timed_out,
                 timeout_message=timeout_message,
+                turn_id=turn_id or "",
             ))
         finally:
             tts_enabled.reset(speak_token)
@@ -729,6 +1194,12 @@ def handle_turn(
     interrupted: bool = False,
     speak: bool = True,
     max_turns: int | None = None,
+    bridges: Any | None = None,
+    hooks_enabled: bool | None = None,
+    llm: Any | None = None,
+    system_prompt: str | None = None,
+    attachments: list[TurnAttachment] | list[dict[str, Any]] | None = None,
+    idempotency_key: str | None = None,
     on_status: StatusEmitter | None = None,
     on_token: TokenEmitter | None = None,
     on_token_clear: ClearEmitter | None = None,
@@ -751,6 +1222,12 @@ def handle_turn(
         interrupted=interrupted,
         speak=speak,
         max_turns=max_turns,
+        bridges=bridges,
+        hooks_enabled=hooks_enabled,
+        llm=llm,
+        system_prompt=system_prompt,
+        attachments=attachments,
+        idempotency_key=idempotency_key,
         on_status=on_status,
         on_token=on_token,
         on_token_clear=on_token_clear,
