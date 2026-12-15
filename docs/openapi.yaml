@@ -1,0 +1,2266 @@
+components:
+  schemas:
+    ApprovalMode:
+      enum:
+      - confirm
+      - auto
+      title: ApprovalMode
+      type: string
+    BoundMcpTools:
+      anyOf:
+      - additionalProperties:
+          items:
+            minLength: 1
+            type: string
+          minItems: 1
+          type: array
+          uniqueItems: true
+        type: object
+      - type: 'null'
+      description: Per-turn MCP tools bound into the LLM tools= channel. Omit/null/{}
+        = none; `{"server":["tool",...]}` only (no "all").
+      examples:
+      - ecommerce:
+        - run_kql
+      - intro-calls:
+        - book_slot
+        - list_slots
+      - {}
+      title: BoundMcpTools
+    BridgeBindingIn:
+      description: 'One external-reasoning binding (`pre_turn` or `post_draft`).
+
+
+        Inactive when `enabled` is false or `canvas_id` is empty — agent behavior
+
+        is unchanged.'
+      examples:
+      - canvas_id: canvas_precheck_v1
+        context:
+          include:
+          - user
+          - assistant
+          n_last_turns: 4
+        enabled: true
+        execution: jit
+        max_feedback_calls: 1
+        on_reject: abort_turn
+      - canvas_id: ''
+        context:
+          include:
+          - user
+          - assistant
+          - tool
+          n_last_turns: 6
+        enabled: false
+        execution: jit
+        max_feedback_calls: 1
+        on_reject: continue
+      properties:
+        canvas_id:
+          default: ''
+          description: Target agent-canvas / workflow id on the bridge service. Empty
+            string keeps the binding inactive even if `enabled` is true.
+          examples:
+          - canvas_precheck_v1
+          - wf_revise_draft
+          title: Canvas Id
+          type: string
+        context:
+          $ref: '#/components/schemas/BridgeContextIn'
+          description: History packer knobs for messages sent to the canvas.
+        enabled:
+          default: false
+          description: Master switch for this binding. Must be true **and** `canvas_id`
+            non-empty for the external call to run.
+          examples:
+          - true
+          - false
+          title: Enabled
+          type: boolean
+        execution:
+          default: jit
+          description: '`jit` = foreground SSE (`POST /agents/chat/completions`) and
+            wait inline; `workflow_run` = background Conductor (`POST .../workflow-runs`)
+            then poll/wait for completion.'
+          enum:
+          - jit
+          - workflow_run
+          examples:
+          - jit
+          - workflow_run
+          title: Execution
+          type: string
+        max_feedback_calls:
+          default: 1
+          description: Max external reasoning rounds allowed for this binding in one
+            invocation (bridge-side loop budget).
+          examples:
+          - 1
+          - 2
+          maximum: 16.0
+          minimum: 1.0
+          title: Max Rounds
+          type: integer
+        on_reject:
+          default: continue
+          description: 'Only meaningful for `pre_turn`. When the canvas rejects: `continue`
+            lets the ReAct loop proceed; `abort_turn` skips the graph, stops in-flight
+            bridges, and returns a localized abort notice.'
+          enum:
+          - continue
+          - abort_turn
+          examples:
+          - continue
+          - abort_turn
+          title: On Reject
+          type: string
+      title: BridgeBindingIn
+      type: object
+    BridgeContextIn:
+      description: Which recent history the external canvas receives for this binding.
+      examples:
+      - include:
+        - user
+        - assistant
+        - tool
+        n_last_turns: 6
+      - include:
+        - user
+        - assistant
+        n_last_turns: 3
+      properties:
+        include:
+          description: 'Message roles to include when packing bridge context. Typical
+            values: `user`, `assistant`, `tool`, `system`. Unknown roles are ignored.'
+          examples:
+          - - user
+            - assistant
+            - tool
+          - - user
+            - assistant
+          items:
+            type: string
+          title: Include
+          type: array
+        n_last_turns:
+          default: 6
+          description: How many most-recent completed turns to pack into the bridge
+            context (0 = none). Packed from the in-memory structured turns already
+            loaded for this turn — no extra DB fetch.
+          examples:
+          - 6
+          - 3
+          - 0
+          maximum: 32.0
+          minimum: 0.0
+          title: N Last Turns
+          type: integer
+      title: BridgeContextIn
+      type: object
+    BridgesConfigIn-Input:
+      description: 'External reasoning bindings for a session (or per-turn overlay).
+
+
+        Omitted / all bindings disabled → agent runs exactly as before (no external
+
+        canvas calls). Session defaults apply; a turn may overlay the same shape.'
+      examples:
+      - post_draft:
+          canvas_id: canvas_revise_v2
+          context:
+            include:
+            - user
+            - assistant
+            - tool
+            n_last_turns: 6
+          enabled: true
+          execution: workflow_run
+          max_feedback_calls: 2
+          on_reject: continue
+        pre_turn:
+          canvas_id: canvas_precheck_v1
+          context:
+            include:
+            - user
+            - assistant
+            n_last_turns: 4
+          enabled: true
+          execution: jit
+          max_feedback_calls: 1
+          on_reject: abort_turn
+      - post_draft:
+          canvas_id: ''
+          enabled: false
+        pre_turn:
+          canvas_id: ''
+          enabled: false
+      properties:
+        post_draft:
+          $ref: '#/components/schemas/BridgeBindingIn'
+          description: 'Runs after the agent produces a draft reply (revise / enrich).
+            `on_reject` is ignored here. Disable per turn with `bridges.post_draft.enabled:
+            false`.'
+        pre_turn:
+          $ref: '#/components/schemas/BridgeBindingIn'
+          description: Runs once after scope/context floors are ready and **before**
+            the ReAct graph. Use for policy gates / intake. Honors `on_reject`. Skipped
+            when `hooks_enabled` is false for the turn.
+      title: BridgesConfigIn
+      type: object
+    BridgesConfigIn-Output:
+      description: 'External reasoning bindings for a session (or per-turn overlay).
+
+
+        Omitted / all bindings disabled → agent runs exactly as before (no external
+
+        canvas calls). Session defaults apply; a turn may overlay the same shape.'
+      examples:
+      - post_draft:
+          canvas_id: canvas_revise_v2
+          context:
+            include:
+            - user
+            - assistant
+            - tool
+            n_last_turns: 6
+          enabled: true
+          execution: workflow_run
+          max_feedback_calls: 2
+          on_reject: continue
+        pre_turn:
+          canvas_id: canvas_precheck_v1
+          context:
+            include:
+            - user
+            - assistant
+            n_last_turns: 4
+          enabled: true
+          execution: jit
+          max_feedback_calls: 1
+          on_reject: abort_turn
+      - post_draft:
+          canvas_id: ''
+          enabled: false
+        pre_turn:
+          canvas_id: ''
+          enabled: false
+      properties:
+        post_draft:
+          $ref: '#/components/schemas/BridgeBindingIn'
+          description: 'Runs after the agent produces a draft reply (revise / enrich).
+            `on_reject` is ignored here. Disable per turn with `bridges.post_draft.enabled:
+            false`.'
+        pre_turn:
+          $ref: '#/components/schemas/BridgeBindingIn'
+          description: Runs once after scope/context floors are ready and **before**
+            the ReAct graph. Use for policy gates / intake. Honors `on_reject`. Skipped
+            when `hooks_enabled` is false for the turn.
+      title: BridgesConfigIn
+      type: object
+    CompressTemplatesIn:
+      description: 'Optional prompts for history compression (session-scoped).
+
+
+        Leave any field empty (`""`) to keep the harness default from `prompts.py`.
+
+
+        | Field | Role | Placeholders | When used |
+
+        | --- | --- | --- | --- |
+
+        | `preamble` | Extra system text for the summarizer (“who you are / how to
+        write”), stacked after safety | — | Every compress call |
+
+        | `fresh` | User prompt for a **new** note (default production path) | `{content}`,
+        `{template}` | Single-shot with no prior |
+
+        | `update` | User prompt for merging into an old note | `{content}`, `{template}`,
+        `{bounded_prior}` | Only when a non-empty prior is passed (fold_middle usually
+        does not) |
+
+        | `sections` | Required heading layout plugged in as `{template}` | `{summary_budget}`
+        | Every compress call |
+
+        | `handoff` | How the finished note is shown to the **main** agent (F4), not
+        the summarizer | `{summary}` | After compress, when F4 is injected |'
+      examples:
+      - fresh: ''
+        handoff: ''
+        preamble: ''
+        sections: ''
+        update: ''
+      - fresh: 'Compress the following transcript into the section template.
+
+
+          Transcript:
+
+          {content}
+
+
+          Template:
+
+          {template}'
+        handoff: 'Earlier conversation (compressed):
+
+          {summary}'
+        preamble: Write terse ops notes for a support agent.
+        sections: '## Goal
+
+          ## Decisions
+
+          ## Open questions
+
+          ## Budget hint (~{summary_budget} tokens)'
+        update: 'Update the prior note with new turns.
+
+
+          Prior:
+
+          {bounded_prior}
+
+
+          New:
+
+          {content}
+
+
+          Template:
+
+          {template}'
+      properties:
+        fresh:
+          default: ''
+          description: User prompt when writing a **new** compressed note. Must include
+            `{content}` and `{template}` if customized. Empty = harness default.
+          examples:
+          - ''
+          - 'Compress the following transcript into the section template.
+
+
+            Transcript:
+
+            {content}
+
+
+            Template:
+
+            {template}'
+          title: Fresh
+          type: string
+        handoff:
+          default: ''
+          description: Wrapper that presents the finished note to the main agent (F4).
+            Must include `{summary}` if customized. Empty = harness default.
+          examples:
+          - ''
+          - 'Earlier conversation (compressed):
+
+            {summary}'
+          title: Handoff
+          type: string
+        preamble:
+          default: ''
+          description: Extra system text for the summarizer, stacked after the harness
+            safety/preamble. Empty = harness default.
+          examples:
+          - ''
+          - Write terse ops notes for a support agent.
+          title: Preamble
+          type: string
+        sections:
+          default: ''
+          description: Heading layout injected as `{template}` into fresh/update.
+            Must include `{summary_budget}` if customized. Empty = harness default.
+          examples:
+          - ''
+          - '## Goal
+
+            ## Decisions
+
+            ## Open questions
+
+            ## Budget (~{summary_budget})'
+          title: Sections
+          type: string
+        update:
+          default: ''
+          description: User prompt when merging into an existing note. Must include
+            `{content}`, `{template}`, `{bounded_prior}` if customized. Usually unused
+            in production fold_middle. Empty = harness default.
+          examples:
+          - ''
+          title: Update
+          type: string
+      title: CompressTemplatesIn
+      type: object
+    CreateSessionRequest:
+      description: 'Bootstrap a session: F0 system prompt, MCP registry, and durable
+        config.
+
+
+        Credentials (`mcp_credentials` / `mcp_headers` / `llm.secret`) are **never**
+
+        accepted here — pass them only on turn / resume.'
+      examples:
+      - bridges:
+          post_draft:
+            canvas_id: ''
+            enabled: false
+          pre_turn:
+            canvas_id: ''
+            enabled: false
+        compress:
+          fresh: ''
+          handoff: ''
+          preamble: ''
+          sections: ''
+          update: ''
+        compress_prompt: ''
+        context_window_budget: 0
+        hooks_enabled: true
+        ltm_enabled: true
+        max_messages: 200
+        max_llm_calls: 0
+        mcp_servers:
+          intro-calls: https://mcp.example/intro/mcp
+        memory_enabled: true
+        mid_turn_checkpoint_every_n: 3
+        mid_turn_checkpoint_min_interval_s: 60.0
+        middle_n: 0
+        session_id: sess_123
+        system_prompt: You are SuperSupport for Acme.
+      - bridges:
+          post_draft:
+            canvas_id: canvas_revise_v2
+            context:
+              include:
+              - user
+              - assistant
+              - tool
+              n_last_turns: 6
+            enabled: true
+            execution: workflow_run
+            max_feedback_calls: 2
+            on_reject: continue
+          pre_turn:
+            canvas_id: canvas_precheck_v1
+            context:
+              include:
+              - user
+              - assistant
+              n_last_turns: 4
+            enabled: true
+            execution: jit
+            max_feedback_calls: 1
+            on_reject: abort_turn
+        compress:
+          fresh: 'Compress the transcript into the template.
+
+
+            Transcript:
+
+            {content}
+
+
+            Template:
+
+            {template}'
+          handoff: 'Earlier conversation (compressed):
+
+            {summary}'
+          preamble: Write terse ops notes for a support agent.
+          sections: '## Goal
+
+            ## Decisions
+
+            ## Open questions
+
+            ## Budget (~{summary_budget})'
+          update: ''
+        compress_prompt: Prefer retention of booking ids and customer locale.
+        context_window_budget: 1500
+        hooks_enabled: true
+        ltm_enabled: false
+        max_messages: 120
+        max_llm_calls: 12
+        mcp_servers:
+          crm: https://mcp.example/crm/mcp
+          intro-calls: https://mcp.example/intro/mcp
+        memory_enabled: true
+        mid_turn_checkpoint_every_n: 2
+        mid_turn_checkpoint_min_interval_s: 30.0
+        middle_n: 24
+        system_prompt: You are SuperSupport. Prefer tools for bookings.
+      properties:
+        bound_mcp_tools:
+          $ref: '#/components/schemas/BoundMcpTools'
+          description: 'MCP tools to expose as native LLM tools on every turn (`tools=`
+            / F2). Shape `{server: [tool,...]}`. Schemas are fetched from the MCP
+            server at turn start. HITL still applies; bound names are allowed even
+            if omitted from per-turn `mcp_tools`. Meta-tools remain for the long tail.'
+        bridges:
+          $ref: '#/components/schemas/BridgesConfigIn-Input'
+          description: 'Session defaults for external reasoning (agent-canvas) bindings:
+            `pre_turn` and `post_draft`. Default is disabled — omitting or leaving
+            bindings inactive keeps the agent identical to pre-bridge behavior. Turns
+            may overlay the same shape via `TurnRequest.bridges`.'
+        compress:
+          $ref: '#/components/schemas/CompressTemplatesIn'
+          description: 'Optional summarizer / F4 templates: `preamble`, `fresh`, `update`,
+            `sections`, `handoff`. Any empty field keeps the harness default from
+            `prompts.py`.'
+        compress_prompt:
+          default: ''
+          description: Optional policy splice inserted under the harness compression
+            safety/preamble (session-wide). Empty = no policy splice. Distinct from
+            `compress.*` template overrides.
+          examples:
+          - ''
+          - Prefer retention of booking ids and customer locale.
+          title: Compress Prompt
+          type: string
+        context_window_budget:
+          default: 0
+          description: Token budget for live middle turn-groups (newest-first packing).
+            Overflowing older middle groups are folded into F4. `0` uses the server
+            default `Settings.context_window_budget`.
+          examples:
+          - 0
+          - 1500
+          minimum: 0.0
+          title: Context Window Budget
+          type: integer
+        hooks_enabled:
+          default: true
+          description: 'Session default for turn hooks. When false, before/after hooks
+            and the `pre_turn` bridge are skipped unless a turn explicitly sets `hooks_enabled:
+            true`.'
+          examples:
+          - true
+          - false
+          title: Hooks Enabled
+          type: boolean
+        ltm_enabled:
+          default: true
+          description: 'When false: disables long-term memory fetch into context and
+            post-turn LTM enqueue. Independent of `memory_enabled`.'
+          examples:
+          - true
+          - false
+          title: Ltm Enabled
+          type: boolean
+        max_messages:
+          default: 100
+          description: Hard cap on visible user+assistant messages retained for this
+            session (1–100). Further turns fail once the cap is reached.
+          examples:
+          - 200
+          - 120
+          maximum: 100.0
+          minimum: 1.0
+          title: Max Messages
+          type: integer
+        max_llm_calls:
+          default: 0
+          description: Default max LLM calls per turn for this session.
+            `0` = server `DEFAULT_MAX_LLM_CALLS`. Per-turn `max_llm_calls` (1–50) overrides
+            when set.
+          examples:
+          - 0
+          - 12
+          maximum: 50.0
+          minimum: 0.0
+          title: Max Turns
+          type: integer
+        mcp_servers:
+          $ref: '#/components/schemas/McpServers'
+          description: 'MCP registry `{name: http(s) URL}` for this session. Auth
+            headers are **not** stored here — send sealed `mcp_credentials` and/or
+            plain `mcp_headers` on each turn/resume.'
+        memory_enabled:
+          default: true
+          description: 'When false: disables USER.md / AGENT.md injection and the
+            `memory_edit` / `memory_read` tools for this session.'
+          examples:
+          - true
+          - false
+          title: Memory Enabled
+          type: boolean
+        mid_turn_checkpoint_every_n:
+          default: 3
+          description: Persist a running mid-turn checkpoint every N successful tool
+            rounds so HITL/barge-in can resume without orphaned tool calls. `0` disables
+            N-based mid-turn checkpoints.
+          examples:
+          - 3
+          - 2
+          - 0
+          minimum: 0.0
+          title: Mid Turn Checkpoint Every N
+          type: integer
+        mid_turn_checkpoint_min_interval_s:
+          default: 60.0
+          description: Also checkpoint when at least this many seconds have elapsed
+            since the last mid-turn snapshot. `0` disables time-based mid-turn checkpoints.
+          examples:
+          - 60.0
+          - 30.0
+          - 0.0
+          minimum: 0.0
+          title: Mid Turn Checkpoint Min Interval S
+          type: number
+        middle_n:
+          default: 0
+          description: Deprecated. Ignored for folding; kept for client/OpenSearch
+            compatibility. Prefer `context_window_budget`.
+          examples:
+          - 0
+          - 24
+          minimum: 0.0
+          title: Middle N
+          type: integer
+        overwrite:
+          default: false
+          description: When true, append a new session-config revision for an existing
+            session_id (upsert). When false, existing sessions are left unchanged.
+          title: Overwrite
+          type: boolean
+        session_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Optional stable session id. If omitted, the server allocates
+            a UUID. Re-POSTing an existing id returns the existing config unless overwrite=true
+            (upsert).
+          examples:
+          - sess_123
+          title: Session Id
+        system_prompt:
+          description: F0 system prompt persisted for this session and injected at
+            the start of every turn's context.
+          examples:
+          - You are SuperSupport for Acme.
+          title: System Prompt
+          type: string
+      required:
+      - system_prompt
+      title: CreateSessionRequest
+      type: object
+    CreateSessionResponse:
+      description: Echo of the durable session config after create/upsert.
+      examples:
+      - bridges:
+          post_draft:
+            canvas_id: ''
+            enabled: false
+          pre_turn:
+            canvas_id: ''
+            enabled: false
+        compress:
+          fresh: ''
+          handoff: ''
+          preamble: ''
+          sections: ''
+          update: ''
+        compress_prompt: ''
+        context_window_budget: 0
+        hooks_enabled: true
+        ltm_enabled: true
+        max_messages: 200
+        max_llm_calls: 0
+        mcp_servers:
+          intro-calls: https://mcp.example/intro/mcp
+        memory_enabled: true
+        mid_turn_checkpoint_every_n: 3
+        mid_turn_checkpoint_min_interval_s: 60.0
+        middle_n: 0
+        session_id: sess_123
+      properties:
+        bound_mcp_tools:
+          $ref: '#/components/schemas/BoundMcpTools'
+          description: Persisted MCP tools bound as native LLM tools.
+        bridges:
+          $ref: '#/components/schemas/BridgesConfigIn-Output'
+          description: Persisted external reasoning bindings for this session.
+        compress:
+          $ref: '#/components/schemas/CompressTemplatesIn'
+          description: Persisted summarizer / F4 template overrides.
+        compress_prompt:
+          default: ''
+          description: Persisted compression policy splice (may be empty).
+          title: Compress Prompt
+          type: string
+        context_window_budget:
+          default: 0
+          description: Persisted middle token budget (`0` = server default at runtime).
+          title: Context Window Budget
+          type: integer
+        hooks_enabled:
+          default: true
+          description: Persisted default for turn hooks / pre_turn bridge gating.
+          title: Hooks Enabled
+          type: boolean
+        ltm_enabled:
+          default: true
+          description: Whether LTM fetch/enqueue is enabled for this session.
+          title: Ltm Enabled
+          type: boolean
+        max_messages:
+          default: 100
+          description: Persisted visible user+assistant message cap.
+          title: Max Messages
+          type: integer
+        max_llm_calls:
+          default: 0
+          description: Persisted default ReAct step budget (`0` = server default).
+          title: Max Turns
+          type: integer
+        mcp_servers:
+          $ref: '#/components/schemas/McpServers'
+          description: 'Persisted MCP registry `{name: http(s) URL}`.'
+        memory_enabled:
+          default: true
+          description: Whether USER.md / AGENT.md + memory tools are enabled.
+          title: Memory Enabled
+          type: boolean
+        mid_turn_checkpoint_every_n:
+          default: 3
+          description: Persisted N-based mid-turn checkpoint cadence.
+          title: Mid Turn Checkpoint Every N
+          type: integer
+        mid_turn_checkpoint_min_interval_s:
+          default: 60.0
+          description: Persisted time-based mid-turn checkpoint interval (seconds).
+          title: Mid Turn Checkpoint Min Interval S
+          type: number
+        middle_n:
+          default: 0
+          description: Deprecated persisted field; ignored for folding.
+          title: Middle N
+          type: integer
+        session_id:
+          description: Allocated or echoed session id.
+          examples:
+          - sess_123
+          title: Session Id
+          type: string
+      required:
+      - session_id
+      - mcp_servers
+      title: CreateSessionResponse
+      type: object
+    DeleteSessionResponse:
+      properties:
+        checkpoints:
+          description: Checkpoint docs deleted.
+          title: Checkpoints
+          type: integer
+        config:
+          description: Session config docs deleted.
+          title: Config
+          type: integer
+        files:
+          default: 0
+          description: Session file blobs deleted.
+          title: Files
+          type: integer
+        history:
+          description: History messages deleted.
+          title: History
+          type: integer
+        session_id:
+          title: Session Id
+          type: string
+      required:
+      - session_id
+      - history
+      - config
+      - checkpoints
+      title: DeleteSessionResponse
+      type: object
+    HTTPValidationError:
+      properties:
+        detail:
+          items:
+            $ref: '#/components/schemas/ValidationError'
+          title: Detail
+          type: array
+      title: HTTPValidationError
+      type: object
+    HistoryMessageOut:
+      properties:
+        content:
+          title: Content
+          type: string
+        created_at:
+          title: Created At
+          type: string
+        role:
+          title: Role
+          type: string
+        turn_id:
+          title: Turn Id
+          type: string
+        turn_index:
+          title: Turn Index
+          type: integer
+      required:
+      - turn_index
+      - role
+      - content
+      - turn_id
+      - created_at
+      title: HistoryMessageOut
+      type: object
+    HistoryResponse:
+      properties:
+        limit:
+          title: Limit
+          type: integer
+        messages:
+          items:
+            $ref: '#/components/schemas/HistoryMessageOut'
+          title: Messages
+          type: array
+        offset:
+          title: Offset
+          type: integer
+        session_id:
+          title: Session Id
+          type: string
+        total:
+          title: Total
+          type: integer
+      required:
+      - session_id
+      - messages
+      - total
+      - limit
+      - offset
+      title: HistoryResponse
+      type: object
+    HistorySearchHit:
+      properties:
+        content:
+          title: Content
+          type: string
+        created_at:
+          title: Created At
+          type: string
+        role:
+          title: Role
+          type: string
+        score:
+          title: Score
+          type: number
+        turn_id:
+          title: Turn Id
+          type: string
+        turn_index:
+          title: Turn Index
+          type: integer
+      required:
+      - turn_index
+      - role
+      - content
+      - turn_id
+      - created_at
+      - score
+      title: HistorySearchHit
+      type: object
+    HistorySearchResponse:
+      properties:
+        hits:
+          items:
+            $ref: '#/components/schemas/HistorySearchHit'
+          title: Hits
+          type: array
+        query:
+          title: Query
+          type: string
+        session_id:
+          title: Session Id
+          type: string
+      required:
+      - session_id
+      - query
+      - hits
+      title: HistorySearchResponse
+      type: object
+    McpServers:
+      additionalProperties:
+        type: string
+      description: 'Session MCP registry: `{name: http(s) URL}`.
+
+
+        Credentials are **not** here — send sealed `mcp_credentials` per turn/resume.'
+      examples:
+      - intro-calls: https://mcp.example/intro/mcp
+      - {}
+      title: McpServers
+      type: object
+    McpTools:
+      anyOf:
+      - const: all
+        type: string
+      - additionalProperties:
+          anyOf:
+          - const: all
+            type: string
+          - items:
+              minLength: 1
+              type: string
+            type: array
+            uniqueItems: true
+        type: object
+      - type: 'null'
+      description: Per-turn MCP allowlist. `"all"` / null = unrestricted; `{}` = none;
+        `{"server":"all"}` or `{"server":["tool",...]}`.
+      examples:
+      - all
+      - intro-calls: all
+      - intro-calls:
+        - book_slot
+        - list_slots
+      - {}
+      title: McpTools
+    MemoryResponse:
+      properties:
+        content:
+          title: Content
+          type: string
+        session_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Session Id
+        target:
+          enum:
+          - user
+          - agent
+          title: Target
+          type: string
+        user_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: User Id
+      required:
+      - target
+      - content
+      title: MemoryResponse
+      type: object
+    MemoryUpsertRequest:
+      properties:
+        content:
+          description: Full markdown body to store as the latest revision.
+          title: Content
+          type: string
+        session_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Optional last-touch session id (not the memory key).
+          title: Session Id
+        target:
+          description: user = USER.md; agent = AGENT.md. Both keyed by user_id (cross-session).
+          enum:
+          - user
+          - agent
+          title: Target
+          type: string
+        user_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Required for both targets (USER.md and AGENT.md are per-user).
+          title: User Id
+      required:
+      - target
+      - content
+      title: MemoryUpsertRequest
+      type: object
+    SessionFileDeleteResponse:
+      properties:
+        deleted:
+          title: Deleted
+          type: boolean
+        file_id:
+          title: File Id
+          type: string
+        session_id:
+          title: Session Id
+          type: string
+        soft:
+          default: true
+          title: Soft
+          type: boolean
+      required:
+      - session_id
+      - file_id
+      - deleted
+      title: SessionFileDeleteResponse
+      type: object
+    SessionFileListResponse:
+      properties:
+        files:
+          items:
+            $ref: '#/components/schemas/SessionFileOut'
+          title: Files
+          type: array
+        session_id:
+          title: Session Id
+          type: string
+      required:
+      - session_id
+      - files
+      title: SessionFileListResponse
+      type: object
+    SessionFileOut:
+      properties:
+        created_at:
+          default: ''
+          title: Created At
+          type: string
+        file_id:
+          title: File Id
+          type: string
+        mime:
+          title: Mime
+          type: string
+        name:
+          title: Name
+          type: string
+        size:
+          default: 0
+          title: Size
+          type: integer
+        status:
+          default: active
+          title: Status
+          type: string
+        url:
+          default: ''
+          title: Url
+          type: string
+      required:
+      - file_id
+      - name
+      - mime
+      title: SessionFileOut
+      type: object
+    SessionStateResponse:
+      description: 'Recoverable runtime state for a session (HITL pause, etc.).
+
+
+        Extra agent-state fields can be added here later without a new route.'
+      properties:
+        confirmation_id:
+          default: ''
+          description: Set when status is awaiting_confirmation.
+          title: Confirmation Id
+          type: string
+        pending:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: Pending tool confirmation payload when paused; otherwise null.
+          title: Pending
+        session_id:
+          title: Session Id
+          type: string
+        status:
+          description: '`idle` (no checkpoint yet), `awaiting_confirmation`, `complete`,
+            `superseded`, or other checkpoint status.'
+          title: Status
+          type: string
+      required:
+      - session_id
+      - status
+      title: SessionStateResponse
+      type: object
+    ToolCallRequest:
+      properties:
+        arguments:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: JSON arguments for the tool.
+          title: Arguments
+        name:
+          description: Harness tool name.
+          title: Name
+          type: string
+        session_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Session Id
+        user_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: User Id
+      required:
+      - name
+      title: ToolCallRequest
+      type: object
+    ToolCallResponse:
+      properties:
+        name:
+          title: Name
+          type: string
+        output:
+          title: Output
+          type: string
+      required:
+      - name
+      - output
+      title: ToolCallResponse
+      type: object
+    TurnAttachment:
+      description: 'One chat attachment on a turn.
+
+
+        The harness never downloads or stores bytes. Only the stub (and `url` / `key`
+
+        when the client sent them) is kept in history / context for this turn.
+
+        `key` is an object-store path for a later S3 fetch — not fetched now.'
+      examples:
+      - key: uploads/sess_123/shots/abc.png
+        mime: image/png
+        name: screenshot.png
+        type: image
+        url: https://cdn.example/shots/abc.png
+      - id: att_01
+        key: uploads/sess_123/docs/invoice.pdf
+        mime: application/pdf
+        name: invoice.pdf
+        size: 20480
+        type: file
+        url: https://cdn.example/docs/invoice.pdf
+      - mime: text/plain
+        name: notes.txt
+        type: file
+      properties:
+        id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Optional client correlation id (not a harness-stored asset
+            id).
+          examples:
+          - att_01
+          title: Id
+        key:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Optional object-store key (e.g. S3 object key / path). Recorded
+            on the stub for a later download; harness does not fetch or store the
+            binary now.
+          examples:
+          - uploads/sess_123/shots/abc.png
+          title: Key
+        mime:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: MIME type if known (e.g. `image/png`, `application/pdf`).
+          examples:
+          - image/png
+          - application/pdf
+          title: Mime
+        name:
+          default: ''
+          description: Original filename if known (display / stub only).
+          examples:
+          - screenshot.png
+          - invoice.pdf
+          title: Name
+          type: string
+        size:
+          anyOf:
+          - minimum: 0.0
+            type: integer
+          - type: 'null'
+          description: Optional byte size hint from the client (not verified).
+          examples:
+          - 20480
+          title: Size
+        type:
+          default: file
+          description: Attachment kind. `image` vs `file` is a hint for clients/models.
+          enum:
+          - file
+          - image
+          examples:
+          - file
+          - image
+          title: Type
+          type: string
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Optional http(s) URL supplied by the caller. Stored on the
+            stub only; harness does not fetch or persist the binary.
+          examples:
+          - https://cdn.example/shots/abc.png
+          title: Url
+      title: TurnAttachment
+      type: object
+    TurnLlmConfig:
+      description: Per-turn OpenAI-compatible chat model override. Ephemeral — never
+        persisted.
+      examples:
+      - base_url: https://openrouter.ai/api/v1
+        model: openai/gpt-4o
+        secret: sk-or-ephemeral
+        temperature: 0.2
+        timeout: 60.0
+      - base_url: https://api.openai.com/v1
+        extra_body:
+          reasoning:
+            effort: low
+        max_tokens: 2048
+        model: gpt-4.1-mini
+        secret: sk-proj-ephemeral
+        top_p: 0.9
+      - base_url: https://openrouter.ai/api/v1
+        enable_thinking: false
+        model: qwen/qwen3-32b
+        secret: sk-or-ephemeral
+      properties:
+        base_url:
+          description: OpenAI-compatible API base URL (no trailing slash required).
+          examples:
+          - https://openrouter.ai/api/v1
+          - https://api.openai.com/v1
+          title: Base Url
+          type: string
+        enable_thinking:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: When set, merges into extra_body as `chat_template_kwargs.enable_thinking`
+            (Qwen/vLLM-style thinking switch). Explicit value wins over a conflicting
+            key already in extra_body.
+          examples:
+          - false
+          - true
+          title: Enable Thinking
+        extra_body:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: Optional extra OpenAI-compatible request body fields (provider-specific,
+            e.g. reasoning effort).
+          examples:
+          - reasoning:
+              effort: low
+          title: Extra Body
+        frequency_penalty:
+          anyOf:
+          - maximum: 2.0
+            minimum: -2.0
+            type: number
+          - type: 'null'
+          description: Frequency penalty. Omit → provider default.
+          title: Frequency Penalty
+        max_tokens:
+          anyOf:
+          - minimum: 1.0
+            type: integer
+          - type: 'null'
+          description: Max completion tokens. Omit → provider default.
+          examples:
+          - 2048
+          title: Max Tokens
+        model:
+          description: OpenAI-compatible model id (e.g. `openai/gpt-4o`).
+          examples:
+          - openai/gpt-4o
+          - gpt-4.1-mini
+          title: Model
+          type: string
+        presence_penalty:
+          anyOf:
+          - maximum: 2.0
+            minimum: -2.0
+            type: number
+          - type: 'null'
+          description: Presence penalty. Omit → provider default.
+          title: Presence Penalty
+        secret:
+          description: API key / bearer secret for this call. Ephemeral — never written
+            to session config, history, or checkpoint.
+          examples:
+          - sk-or-ephemeral
+          title: Secret
+          type: string
+        temperature:
+          anyOf:
+          - maximum: 2.0
+            minimum: 0.0
+            type: number
+          - type: 'null'
+          description: Sampling temperature. Omit → harness/client default.
+          examples:
+          - 0.2
+          title: Temperature
+        timeout:
+          anyOf:
+          - minimum: 1.0
+            type: number
+          - type: 'null'
+          description: HTTP timeout seconds for the model client. Omit → server default.
+          examples:
+          - 60.0
+          title: Timeout
+        top_p:
+          anyOf:
+          - maximum: 1.0
+            minimum: 0.0
+            type: number
+          - type: 'null'
+          description: Nucleus sampling. Omit → harness/client default.
+          examples:
+          - 0.9
+          title: Top P
+      required:
+      - model
+      - base_url
+      - secret
+      title: TurnLlmConfig
+      type: object
+    TurnRequest:
+      description: Run one text turn (non-stream or stream body).
+      examples:
+      - approval_mode: confirm
+        max_llm_calls: 25
+        mcp_credentials: <base64-sealed-headers-json>
+        mcp_key_alias: voice-1
+        mcp_tools:
+          intro-calls:
+          - book_slot
+        session_id: sess_123
+        speak: true
+        text: Book an intro call tomorrow at 2pm
+        user_id: user_456
+      - bridges:
+          post_draft:
+            enabled: false
+          pre_turn:
+            canvas_id: canvas_precheck_v1
+            enabled: true
+            execution: jit
+            on_reject: abort_turn
+        hooks_enabled: true
+        llm:
+          base_url: https://openrouter.ai/api/v1
+          model: openai/gpt-4o
+          secret: sk-or-ephemeral
+          temperature: 0.2
+          timeout: 60.0
+        mcp_headers:
+          Authorization: Bearer sk-mcp-ephemeral
+        mcp_tools: all
+        session_id: sess_123
+        text: Summarize open tickets
+      - attachments:
+        - key: uploads/sess_123/shots/abc.png
+          mime: image/png
+          name: screenshot.png
+          type: image
+          url: https://cdn.example/shots/abc.png
+        session_id: sess_123
+        text: What is wrong with this screenshot?
+      properties:
+        approval_mode:
+          anyOf:
+          - $ref: '#/components/schemas/ApprovalMode'
+          - type: 'null'
+          description: '`confirm` (HITL) or `auto`. Defaults from server settings.'
+        attachments:
+          anyOf:
+          - items:
+              $ref: '#/components/schemas/TurnAttachment'
+            type: array
+          - type: 'null'
+          description: 'Optional per-turn chat attachments (OpenAI-style). Ephemeral:
+            the harness records a text stub plus `url` when provided — it does **not**
+            download or store file bytes. Not scoped to the session ledger.'
+          examples:
+          - - key: uploads/sess_123/shots/abc.png
+              mime: image/png
+              name: screenshot.png
+              type: image
+              url: https://cdn.example/shots/abc.png
+          title: Attachments
+        bridges:
+          anyOf:
+          - $ref: '#/components/schemas/BridgesConfigIn-Input'
+          - type: 'null'
+          description: Optional per-turn overlay for external reasoning bindings.
+            Omitted → session/profile only; inactive → no external call. Set post_draft.enabled
+            false to switch off external revise this turn.
+        hooks_enabled:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          description: When false, skip before/after turn hooks and pre_turn bridge
+            for this turn. Omit/null → session default (usually true).
+          title: Hooks Enabled
+        interrupted:
+          default: false
+          description: Prior turn was barge-in interrupted.
+          title: Interrupted
+          type: boolean
+        llm:
+          anyOf:
+          - $ref: '#/components/schemas/TurnLlmConfig'
+          - type: 'null'
+          description: Optional OpenAI-compatible model override for this turn only.
+            Requires model, base_url, and secret. Secret is never persisted.
+        locale:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: BCP-47 locale hint.
+          title: Locale
+        max_llm_calls:
+          anyOf:
+          - maximum: 50.0
+            minimum: 1.0
+            type: integer
+          - type: 'null'
+          description: Max LLM calls for this turn (ReAct; recursion_limit = 2×). Omit/null → session
+            default, else server DEFAULT_MAX_LLM_CALLS. Allowed 1-50 when set.
+          title: Max Turns
+        mcp_credentials:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Base64 X25519 sealed-box ciphertext of MCP headers JSON.
+          title: Mcp Credentials
+        mcp_headers:
+          anyOf:
+          - additionalProperties:
+              type: string
+            type: object
+          - type: 'null'
+          description: Plain MCP HTTP headers for this turn (e.g. Authorization).
+            Never stored. May be combined with sealed mcp_credentials; plain values
+            override on key collision.
+          title: Mcp Headers
+        mcp_key_alias:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Keyring alias for X25519 sealed-box private key (PEM).
+          title: Mcp Key Alias
+        mcp_tools:
+          $ref: '#/components/schemas/McpTools'
+          description: Per-turn MCP allowlist. Core harness tools always available.
+        session_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Existing session id; created if omitted.
+          title: Session Id
+        speak:
+          default: true
+          description: Enable TTS audio on stream.
+          title: Speak
+          type: boolean
+        system_prompt:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Optional caller persona / product system prompt for this turn.
+            Emitted as the second SystemMessage after the harness guardrails (from
+            HARNESS_SYSTEM_PROMPT / built-in default). Omit → session system_prompt
+            when set.
+          examples:
+          - You are SuperSupport for Acme. Be concise.
+          title: System Prompt
+        text:
+          description: User utterance for this turn.
+          title: Text
+          type: string
+        user_id:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: End-user id for LTM/history.
+          title: User Id
+      required:
+      - text
+      title: TurnRequest
+      type: object
+    TurnResponse:
+      description: Non-stream turn result (same finish metadata as NDJSON `final`).
+      examples:
+      - confirmation_id: ''
+        context_budget: 8900
+        context_used: 4450
+        cost: 0.0042
+        cost_breakdown: []
+        fill: 0.5
+        input_tokens: 1840
+        output_tokens: 96
+        reply: Your booking is confirmed for Friday at 3pm.
+        session_id: sess_123
+        status: complete
+        total_tokens: 1936
+        turn_id: 6f2c1a8e-3b9d-4e1f-9a20-112233445566
+      properties:
+        confirmation_id:
+          default: ''
+          description: Set when status is awaiting_confirmation.
+          title: Confirmation Id
+          type: string
+        context_budget:
+          default: 0
+          title: Context Budget
+          type: integer
+        context_used:
+          default: 0
+          title: Context Used
+          type: integer
+        cost:
+          default: 0.0
+          description: Sum of LLM gateway `cost` values observed for this turn (when
+            provided).
+          title: Cost
+          type: number
+        cost_breakdown:
+          description: Optional provider-specific per-call usage blobs when the gateway
+            sent cost metadata. Shape varies by provider; treat as opaque.
+          items:
+            type: object
+          title: Cost Breakdown
+          type: array
+        fill:
+          default: 0.0
+          title: Fill
+          type: number
+        input_tokens:
+          default: 0
+          title: Input Tokens
+          type: integer
+        output_tokens:
+          default: 0
+          title: Output Tokens
+          type: integer
+        pending:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: Pending MCP confirmation payload when paused.
+          title: Pending
+        reply:
+          title: Reply
+          type: string
+        session_id:
+          title: Session Id
+          type: string
+        status:
+          default: complete
+          description: complete | awaiting_confirmation | …
+          title: Status
+          type: string
+        total_tokens:
+          default: 0
+          title: Total Tokens
+          type: integer
+        turn_id:
+          default: ''
+          description: History id of the assistant message persisted at response finish.
+          title: Turn Id
+          type: string
+      required:
+      - reply
+      - session_id
+      title: TurnResponse
+      type: object
+    TurnResumeRequest:
+      description: 'Approve/reject a paused turn.
+
+
+        `mcp_tools` / `mcp_servers` come from checkpoint / session — not this body.
+
+        Re-send sealed `mcp_credentials` and/or plain `mcp_headers` when the paused
+        turn had MCP auth.'
+      examples:
+      - arguments:
+          when: friday
+        confirmation_id: cnf_abc
+        decision: approve
+        mcp_credentials: <base64-sealed-headers-json>
+        mcp_key_alias: voice-1
+        session_id: sess_123
+      properties:
+        arguments:
+          anyOf:
+          - type: object
+          - type: 'null'
+          description: Optional key/value tool args on approve; omit to use pending.arguments.
+          title: Arguments
+        confirmation_id:
+          title: Confirmation Id
+          type: string
+        decision:
+          description: HITL decision for the pending MCP tool call.
+          enum:
+          - approve
+          - reject
+          title: Decision
+          type: string
+        llm:
+          anyOf:
+          - $ref: '#/components/schemas/TurnLlmConfig'
+          - type: 'null'
+          description: Optional OpenAI-compatible model override for the resumed turn.
+            Secret is never persisted.
+        mcp_credentials:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Re-send sealed headers JSON each resume (never stored).
+          title: Mcp Credentials
+        mcp_headers:
+          anyOf:
+          - additionalProperties:
+              type: string
+            type: object
+          - type: 'null'
+          description: Plain MCP HTTP headers for this resume (never stored). Combined
+            with sealed credentials when both are sent.
+          title: Mcp Headers
+        mcp_key_alias:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Keyring alias; required with mcp_credentials.
+          title: Mcp Key Alias
+        reject_reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+          description: Optional reason when decision is reject.
+          title: Reject Reason
+        session_id:
+          title: Session Id
+          type: string
+        speak:
+          default: true
+          title: Speak
+          type: boolean
+      required:
+      - session_id
+      - confirmation_id
+      - decision
+      title: TurnResumeRequest
+      type: object
+    ValidationError:
+      properties:
+        loc:
+          items:
+            anyOf:
+            - type: string
+            - type: integer
+          title: Location
+          type: array
+        msg:
+          title: Message
+          type: string
+        type:
+          title: Error Type
+          type: string
+      required:
+      - loc
+      - msg
+      - type
+      title: ValidationError
+      type: object
+info:
+  description: "HTTP harness for text turns, HITL resume, session bootstrap, and tools.\n\
+    \n**Session bootstrap (`POST /v1/sessions`)**\n- `system_prompt` — F0 system prompt\
+    \ for the whole session\n- `mcp_servers` — `{name: http(s) URL}` registry (credentials\
+    \ are per-turn, never here)\n- `bound_mcp_tools` — `{server: [tools]}` MCP tools\
+    \ bound as native LLM tools (`tools=` / F2)\n- Cap / memory: `max_messages`, `memory_enabled`,\
+    \ `ltm_enabled`, `max_llm_calls`\n- History compression: `compress_prompt` + `compress`\
+    \ (`preamble` / `fresh` / `update` / `sections` / `handoff`)\n- Mid-turn checkpoints:\
+    \ `mid_turn_checkpoint_every_n`, `mid_turn_checkpoint_min_interval_s`\n- External\
+    \ reasoning: `bridges` (`pre_turn` / `post_draft`) + default `hooks_enabled`\n\
+    \n**MCP (per turn / resume)**\n- Auth: sealed `mcp_credentials` (X25519 + `mcp_key_alias`)\
+    \ and/or plain `mcp_headers`; never stored\n- Allowlist: `mcp_tools` (`\"all\"\
+    ` | `{server: \"all\"|[tools]}`)\n\n**Attachments (per turn)**\n- `attachments[]`\
+    \ — OpenAI-style chat attachments on the turn (`type`, `name`, `mime`, optional\
+    \ `url` / `key` / `id` / `size`)\n- Ephemeral: harness keeps stub + URL only in\
+    \ history/context; **never** stores or fetches binary\n- Not session-scoped; harness\
+    \ never persists file bytes\n\n**Idempotency**\n- Session: client-chosen `session_id`\
+    \ — retry with same id returns existing config\n- Turn: optional `Idempotency-Key`\
+    \ header; same key replays the first result (claims in resume-claim index)\n\n\
+    **LLM (per turn)**\n- Optional `llm` override: OpenAI-compatible `model`, `base_url`,\
+    \ `secret`, plus\n  optional `timeout` / `temperature` / `top_p` / `max_tokens`\
+    \ / penalties / `extra_body` / `enable_thinking`\n- Secret is ephemeral (not written\
+    \ to session, history, or checkpoint)\n"
+  title: SuperSupport Harness API
+  version: 1.0.0
+openapi: 3.1.0
+paths:
+  /health:
+    get:
+      operationId: health
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: Successful Response
+      summary: Liveness
+      tags:
+      - meta
+  /v1/memory:
+    get:
+      operationId: get_memory
+      parameters:
+      - in: query
+        name: target
+        required: true
+        schema:
+          enum:
+          - user
+          - agent
+          title: Target
+          type: string
+      - in: query
+        name: user_id
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: User Id
+      - in: query
+        name: session_id
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Session Id
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Fetch latest USER/AGENT memory
+      tags:
+      - memory
+    put:
+      operationId: upsert_memory
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemoryUpsertRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemoryResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Upsert USER/AGENT memory (append revision)
+      tags:
+      - memory
+  /v1/sessions:
+    post:
+      operationId: create_session
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSessionRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateSessionResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Create session (prompt + MCP servers)
+      tags:
+      - sessions
+  /v1/sessions/{session_id}:
+    delete:
+      description: 'Purge session-scoped data from OpenSearch.
+
+
+        Deletes conversation history, session config revisions, and checkpoints.
+
+        Does not remove USER.md / AGENT.md or mem0 LTM (those are per-user).'
+      operationId: delete_session
+      parameters:
+      - in: path
+        name: session_id
+        required: true
+        schema:
+          title: Session Id
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeleteSessionResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Delete session history + config (+ checkpoints)
+      tags:
+      - sessions
+    get:
+      operationId: get_session
+      parameters:
+      - in: path
+        name: session_id
+        required: true
+        schema:
+          title: Session Id
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateSessionResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Get session config
+      tags:
+      - sessions
+  /v1/sessions/{session_id}/files:
+    get:
+      operationId: list_session_files
+      parameters:
+      - in: path
+        name: session_id
+        required: true
+        schema:
+          title: Session Id
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionFileListResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: List session file metadata stubs (no binaries)
+      tags:
+      - sessions
+  /v1/sessions/{session_id}/files/{file_id}:
+    delete:
+      operationId: delete_session_file
+      parameters:
+      - in: path
+        name: session_id
+        required: true
+        schema:
+          title: Session Id
+          type: string
+      - in: path
+        name: file_id
+        required: true
+        schema:
+          title: File Id
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionFileDeleteResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Soft-delete a session file
+      tags:
+      - sessions
+  /v1/sessions/{session_id}/history:
+    get:
+      operationId: session_history
+      parameters:
+      - in: path
+        name: session_id
+        required: true
+        schema:
+          title: Session Id
+          type: string
+      - description: Page size.
+        in: query
+        name: limit
+        required: false
+        schema:
+          default: 50
+          description: Page size.
+          maximum: 500
+          minimum: 1
+          title: Limit
+          type: integer
+      - description: Number of messages to skip.
+        in: query
+        name: offset
+        required: false
+        schema:
+          default: 0
+          description: Number of messages to skip.
+          minimum: 0
+          title: Offset
+          type: integer
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HistoryResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: List session history
+      tags:
+      - sessions
+  /v1/sessions/{session_id}/history/search:
+    get:
+      operationId: session_history_search
+      parameters:
+      - in: path
+        name: session_id
+        required: true
+        schema:
+          title: Session Id
+          type: string
+      - description: Full-text query or ref=<turn_id>.
+        in: query
+        name: q
+        required: true
+        schema:
+          description: Full-text query or ref=<turn_id>.
+          minLength: 1
+          title: Q
+          type: string
+      - description: Max hits to return.
+        in: query
+        name: top_k
+        required: false
+        schema:
+          default: 5
+          description: Max hits to return.
+          maximum: 20
+          minimum: 1
+          title: Top K
+          type: integer
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HistorySearchResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Search session history
+      tags:
+      - sessions
+  /v1/sessions/{session_id}/state:
+    get:
+      description: Return live session state (e.g. pending HITL after refresh).
+      operationId: get_session_state
+      parameters:
+      - in: path
+        name: session_id
+        required: true
+        schema:
+          title: Session Id
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionStateResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Get recoverable session runtime state
+      tags:
+      - sessions
+  /v1/sessions/{session_id}/turn/stop:
+    post:
+      description: 'Cooperatively cancel the active ReAct turn for this session (if
+        any).
+
+
+        Sets a process-local stop flag checked between LLM chunks and agent/tool
+
+        steps. The streaming turn ends with a `cancelled` event (not `final`).
+
+        Returns `stopped=false` when no in-flight turn is registered in this process.'
+      operationId: stop_turn
+      parameters:
+      - in: path
+        name: session_id
+        required: true
+        schema:
+          title: Session Id
+          type: string
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                title: Response Stop Turn
+                type: object
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Stop an in-flight text turn
+      tags:
+      - turn
+  /v1/tools:
+    get:
+      operationId: list_tools
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: Successful Response
+      summary: List OpenAI-style tool schemas
+      tags:
+      - tools
+  /v1/tools/call:
+    post:
+      operationId: call_tool
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ToolCallRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ToolCallResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Invoke a harness tool
+      tags:
+      - tools
+  /v1/turn:
+    post:
+      operationId: turn
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Idempotency-Key
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TurnRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TurnResponse'
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Run a text turn
+      tags:
+      - turn
+  /v1/turn/resume:
+    post:
+      description: 'Approve or reject a paused MCP confirmation; NDJSON like `/v1/turn/stream`.
+
+
+        Sample finish line after approve (same shape as turn stream `final`):
+
+
+        ```json
+
+        {"type":"final","reply":"Booked.","session_id":"sess_123","turn_id":"6f2c1a8e-3b9d-4e1f-9a20-112233445566","input_tokens":220,"output_tokens":12,"total_tokens":232,"context_used":4100,"context_budget":8900,"fill":0.4607,"cost":0.0008}
+
+        ```
+
+
+        `cost_breakdown` is provider-specific and omitted from samples.'
+      operationId: turn_resume
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TurnResumeRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Resume a paused confirmation (NDJSON)
+      tags:
+      - turn
+  /v1/turn/stream:
+    post:
+      description: "NDJSON stream of turn events (`application/x-ndjson`), one JSON\
+        \ object per line.\n\n    Sample events (illustrative; fields may be omitted\
+        \ when zero/absent):\n\n    ```json\n    {\"type\":\"status\",\"text\":\"\
+        Looking up availability…\"}\n    {\"type\":\"token_clear\"}\n    {\"type\"\
+        :\"token\",\"text\":\"Your booking \"}\n    {\"type\":\"token\",\"text\":\"\
+        is confirmed.\"}\n    {\"type\":\"usage\",\"input_tokens\":1840,\"output_tokens\"\
+        :96,\"total_tokens\":1936,\"context_used\":4450,\"context_budget\":8900,\"\
+        fill\":0.5,\"cost\":0.0042}\n    {\"type\":\"audio.start\",\"format\":\"pcm16\"\
+        ,\"sampleRate\":24000}\n    {\"type\":\"audio\",\"data\":\"<base64-pcm16>\"\
+        }\n    {\"type\":\"audio.end\"}\n    {\"type\":\"checkpoint\",\"checkpoint_id\"\
+        :\"ckpt_01\",\"session_id\":\"sess_123\",\"status\":\"running\",\"tool_rounds\"\
+        :3}\n    {\"type\":\"confirmation_required\",\"confirmation_id\":\"cnf_abc\"\
+        ,\"server\":\"intro-calls\",\"tool_name\":\"book_slot\",\"arguments\":{\"\
+        when\":\"friday\"}}\n    {\"type\":\"paused\",\"session_id\":\"sess_123\"\
+        ,\"confirmation_id\":\"cnf_abc\",\"pending\":{\"confirmation_id\":\"cnf_abc\"\
+        ,\"tool_name\":\"book_slot\"}}\n    {\"type\":\"final\",\"reply\":\"Your booking\
+        \ is confirmed for Friday at 3pm.\",\"session_id\":\"sess_123\",\"turn_id\"\
+        :\"6f2c1a8e-3b9d-4e1f-9a20-112233445566\",\"input_tokens\":1840,\"output_tokens\"\
+        :96,\"total_tokens\":1936,\"context_used\":4450,\"context_budget\":8900,\"\
+        fill\":0.5,\"cost\":0.0042}\n    {\"type\":\"error\",\"message\":\"session\
+        \ history full\"}\n    {\"type\":\"cancelled\",\"session_id\":\"sess_123\"\
+        ,\"reply\":\"\",\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\"\
+        :120,\"context_used\":2000,\"context_budget\":8900,\"fill\":0.22,\"cost\"\
+        :0.0}\n    ```\n\n    Notes:\n    - `usage` events are cumulative during the\
+        \ turn; `final` repeats finish metadata.\n    - `turn_id` is the assistant\
+        \ history id, available only on `final` after sync persist.\n    - `cost`\
+        \ is best-effort from the LLM gateway when present. `cost_breakdown` is\n\
+        \      provider-specific and omitted from these samples.\n    - Audio events\
+        \ appear only when `speak=true`.\n    - HITL pause uses `confirmation_required`\
+        \ then `paused` (no `final` until resume).\n- `cancelled` is emitted when\
+        \ `POST /v1/sessions/{session_id}/turn/stop` stops an in-flight turn."
+      operationId: turn_stream
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        required: false
+        schema:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Idempotency-Key
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TurnRequest'
+        required: true
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {}
+          description: Successful Response
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+          description: Validation Error
+      summary: Run a text turn (NDJSON stream)
+      tags:
+      - turn

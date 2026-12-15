@@ -82,6 +82,8 @@ class SessionConfig:
     session_id: str
     system_prompt: str = ""
     mcp_servers: dict[str, str] = field(default_factory=dict)
+    # MCP tools bound as native LLM tools (F2 / tools=) for every turn.
+    bound_mcp_tools: dict[str, list[str]] = field(default_factory=dict)
     # Max visible user+assistant messages before turns are rejected.
     max_messages: int = MAX_VISIBLE_MESSAGES
     # When False: no USER/AGENT.md in context, no memory_edit/memory_read tools.
@@ -103,14 +105,18 @@ class SessionConfig:
     bridges: BridgesConfig = field(default_factory=BridgesConfig)
     # Default for turns; turn payload may override / switch off.
     hooks_enabled: bool = True
-    # ReAct max steps default for turns; 0 → server DEFAULT_MAX_TURNS.
-    max_turns: int = 0
+    # Max LLM calls per turn default; 0 → server DEFAULT_MAX_LLM_CALLS.
+    max_llm_calls: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
             "system_prompt": self.system_prompt,
             "mcp_servers": dict(self.mcp_servers),
+            "bound_mcp_tools": {
+                str(k): [str(t) for t in v]
+                for k, v in dict(self.bound_mcp_tools or {}).items()
+            },
             "max_messages": int(self.max_messages),
             "memory_enabled": bool(self.memory_enabled),
             "ltm_enabled": bool(self.ltm_enabled),
@@ -130,7 +136,7 @@ class SessionConfig:
                 else BridgesConfig.from_mapping(self.bridges).to_dict()
             ),
             "hooks_enabled": bool(self.hooks_enabled),
-            "max_turns": int(self.max_turns or 0),
+            "max_llm_calls": int(self.max_llm_calls or 0),
         }
 
     @classmethod
@@ -176,10 +182,11 @@ class SessionConfig:
             min_interval = 60.0
         min_interval = max(0.0, min_interval)
         try:
-            max_turns_sess = int(data.get("max_turns") or 0)
+            raw_llm_cap = data.get("max_llm_calls", data.get("max_turns", 0))
+            max_llm_calls_sess = int(raw_llm_cap or 0)
         except (TypeError, ValueError):
-            max_turns_sess = 0
-        max_turns_sess = max(0, max_turns_sess)
+            max_llm_calls_sess = 0
+        max_llm_calls_sess = max(0, max_llm_calls_sess)
         hooks_raw = data.get("hooks_enabled", True)
         if isinstance(hooks_raw, str):
             hooks_enabled = hooks_raw.strip().lower() not in (
@@ -187,12 +194,25 @@ class SessionConfig:
             )
         else:
             hooks_enabled = bool(hooks_raw)
+        from harness.turn_scope import normalize_bound_mcp_tools, bound_mcp_tools_as_jsonable
+
+        bound_raw = data.get("bound_mcp_tools")
+        try:
+            bound_mcp_tools = bound_mcp_tools_as_jsonable(
+                normalize_bound_mcp_tools(
+                    bound_raw if isinstance(bound_raw, dict) else None
+                )
+            )
+        except ValueError:
+            bound_mcp_tools = {}
+
         return cls(
             session_id=sid,
             system_prompt=str(data.get("system_prompt") or ""),
             mcp_servers=normalize_mcp_servers(
                 servers_raw if isinstance(servers_raw, dict) else {}
             ),
+            bound_mcp_tools=bound_mcp_tools,
             max_messages=max_messages,
             memory_enabled=memory_enabled,
             ltm_enabled=ltm_enabled,
@@ -206,7 +226,7 @@ class SessionConfig:
             mid_turn_checkpoint_min_interval_s=min_interval,
             bridges=BridgesConfig.from_mapping(data.get("bridges")),
             hooks_enabled=hooks_enabled,
-            max_turns=max_turns_sess,
+            max_llm_calls=max_llm_calls_sess,
         )
 
 
@@ -947,6 +967,7 @@ class HarnessSession:
         session_id: str,
         system_prompt: str,
         mcp_servers: dict[str, str] | None = None,
+        bound_mcp_tools: dict[str, list[str]] | None = None,
         max_messages: int = MAX_VISIBLE_MESSAGES,
         memory_enabled: bool = True,
         ltm_enabled: bool = True,
@@ -958,7 +979,7 @@ class HarnessSession:
         mid_turn_checkpoint_min_interval_s: float = 60.0,
         bridges: BridgesConfig | Mapping[str, Any] | None = None,
         hooks_enabled: bool = True,
-        max_turns: int = 0,
+        max_llm_calls: int = 0,
         overwrite: bool = False,
     ) -> SessionConfig:
         """Bootstrap a session: F0 system_prompt + MCP server name→URL map."""
@@ -966,6 +987,7 @@ class HarnessSession:
             session_id=session_id,
             system_prompt=system_prompt,
             mcp_servers=mcp_servers,
+            bound_mcp_tools=bound_mcp_tools,
             max_messages=max_messages,
             memory_enabled=memory_enabled,
             ltm_enabled=ltm_enabled,
@@ -977,7 +999,7 @@ class HarnessSession:
             mid_turn_checkpoint_min_interval_s=mid_turn_checkpoint_min_interval_s,
             bridges=bridges,
             hooks_enabled=hooks_enabled,
-            max_turns=max_turns,
+            max_llm_calls=max_llm_calls,
             overwrite=overwrite,
         )
 

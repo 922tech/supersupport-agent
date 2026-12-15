@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 from contextlib import contextmanager
 from typing import Any, Iterator
 
@@ -25,8 +26,38 @@ from harness.observability import phoenix_backend as _phoenix
 
 logger = logging.getLogger(__name__)
 
+# Always-on file sink so `tail -f /tmp/bridge_observe_spans.log` shows live hook spans
+# (uvicorn stdout alone is easy to miss when attached to a pts).
+_BRIDGE_FILE_LOG = Path("/tmp/bridge_observe_spans.log")
+_bridge_file_handler: logging.Handler | None = None
+
+
+def _ensure_bridge_file_log() -> None:
+    global _bridge_file_handler
+    if _bridge_file_handler is not None:
+        return
+    try:
+        _BRIDGE_FILE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(_BRIDGE_FILE_LOG, encoding="utf-8")
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s")
+        )
+        logger.addHandler(handler)
+        # Also capture phoenix/langfuse backend bridge_call lines.
+        logging.getLogger("harness.observability.phoenix_backend").addHandler(handler)
+        logging.getLogger("harness.observability.langfuse_backend").addHandler(handler)
+        logging.getLogger("harness.turn").addHandler(handler)
+        logging.getLogger("harness.graph").addHandler(handler)
+        _bridge_file_handler = handler
+        logger.info("bridge file log → %s", _BRIDGE_FILE_LOG)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("bridge file log setup failed: %s", exc)
+
 __all__ = [
+    "turn_config_for_trace",
     "observe_turn",
+    "observe_bridge",
     "observe_context_summary",
     "record_turn_context",
     "set_turn_output",
@@ -115,6 +146,24 @@ def _merge_configs(parts: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
+
+def turn_config_for_trace() -> dict[str, Any]:
+    """Snapshot bound TurnScope for the current turn trace (empty if unbound)."""
+    try:
+        from harness.turn_scope import get_turn_scope
+
+        scope = get_turn_scope()
+    except Exception:  # noqa: BLE001
+        return {}
+    if scope is None:
+        return {}
+    try:
+        return scope.for_trace()
+    except Exception:  # noqa: BLE001
+        logger.warning("turn_config_for_trace failed", exc_info=True)
+        return {}
+
+
 @contextmanager
 def observe_turn(
     *,
@@ -122,6 +171,7 @@ def observe_turn(
     user_text: str,
     user_id: str | None = None,
     tags: list[str] | None = None,
+    turn_config: dict[str, Any] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """One user turn on the selected backend; yields LC config."""
     backend = _active()
@@ -129,13 +179,97 @@ def observe_turn(
         yield {}
         return
     tags = tags or ["harness", "turn"]
+    cfg_snap = turn_config if turn_config is not None else turn_config_for_trace()
     with backend.turn(
         session_id=session_id,
         user_text=user_text,
         user_id=user_id,
         tags=tags,
+        turn_config=cfg_snap,
     ) as cfg:
         yield _merge_configs([cfg or {}])
+
+
+@contextmanager
+def observe_bridge(
+    *,
+    phase: str,
+    agent_id: str = "",
+    session_id: str = "",
+    round: int = 1,
+    execution: str = "jit",
+    inputs: dict[str, Any] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Trace one external bridge/hook call under the active turn span.
+
+    Yields ``{"set_output": callable}``. Callers should pass the bridge final
+    (dict / BridgeOutput.model_dump) so the span + file log show the result.
+    """
+    _ensure_bridge_file_log()
+    logger.info(
+        "bridge.span enter phase=%s agent_id=%s session_id=%s round=%s execution=%s",
+        phase,
+        agent_id,
+        session_id,
+        round,
+        execution,
+    )
+    backend = _active()
+    recorded: dict[str, Any] = {"output": None}
+
+    def _log_output(payload: Any) -> None:
+        recorded["output"] = payload
+        try:
+            import json as _json
+
+            text = _json.dumps(payload, default=str, ensure_ascii=False)
+        except Exception:  # noqa: BLE001
+            text = str(payload)
+        logger.info(
+            "bridge.span output phase=%s agent_id=%s payload=%s",
+            phase,
+            agent_id,
+            text[:4_000],
+        )
+
+    try:
+        if backend is None or not hasattr(backend, "bridge_call"):
+            logger.info(
+                "bridge.span skip phase=%s reason=no_backend backend=%s",
+                phase,
+                tracing_backend(),
+            )
+
+            def _set_output(payload: Any) -> None:
+                _log_output(payload)
+
+            yield {"set_output": _set_output}
+            return
+        with backend.bridge_call(
+            phase=phase,
+            agent_id=agent_id,
+            session_id=session_id,
+            round=round,
+            execution=execution,
+            inputs=inputs,
+        ) as backend_rec:
+            backend_set = None
+            if isinstance(backend_rec, dict):
+                backend_set = backend_rec.get("set_output")
+
+            def _set_output(payload: Any) -> None:
+                _log_output(payload)
+                if callable(backend_set):
+                    backend_set(payload)
+
+            yield {"set_output": _set_output}
+    finally:
+        logger.info(
+            "bridge.span exit phase=%s agent_id=%s had_output=%s",
+            phase,
+            agent_id,
+            recorded["output"] is not None,
+        )
 
 
 @contextmanager
@@ -226,3 +360,9 @@ def langfuse_invoke_config(
         },
         "run_name": "supersupport-turn",
     }
+
+# Install bridge file sink on import so gate skips are visible too.
+try:
+    _ensure_bridge_file_log()
+except Exception:
+    pass

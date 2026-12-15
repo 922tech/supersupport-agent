@@ -1,4 +1,4 @@
-"""Per-turn hooks_enabled / max_turns and compile-time bridge graph pick."""
+"""Per-turn hooks_enabled / max_llm_calls and compile-time bridge graph pick."""
 
 from __future__ import annotations
 
@@ -27,24 +27,24 @@ def _hs() -> HarnessSession:
     )
 
 
-def test_session_defaults_hooks_and_max_turns_roundtrip():
+def test_session_defaults_hooks_and_max_llm_calls_roundtrip():
     cfg = SessionConfig(
         session_id="g1",
         system_prompt="hi",
         hooks_enabled=False,
-        max_turns=7,
+        max_llm_calls=7,
     )
     got = SessionConfig.from_dict(cfg.to_dict())
     assert got.hooks_enabled is False
-    assert got.max_turns == 7
+    assert got.max_llm_calls == 7
 
 
-def test_missing_hooks_max_turns_compat():
+def test_missing_hooks_max_llm_calls_compat():
     got = SessionConfig.from_dict(
         {"session_id": "g2", "system_prompt": "hi", "mcp_servers": {}}
     )
     assert got.hooks_enabled is True
-    assert got.max_turns == 0
+    assert got.max_llm_calls == 0
 
 
 def test_api_turn_accepts_hooks_enabled_false(monkeypatch):
@@ -66,7 +66,7 @@ def test_api_turn_accepts_hooks_enabled_false(monkeypatch):
             "text": "hello",
             "session_id": "gate-sess",
             "hooks_enabled": False,
-            "max_turns": 3,
+            "max_llm_calls": 3,
             "mcp_tools": {},
         },
     )
@@ -76,11 +76,18 @@ def test_api_turn_accepts_hooks_enabled_false(monkeypatch):
 def test_scope_carries_gates():
     scope = make_turn_scope(
         hooks_enabled=False,
-        max_turns=4,
+        max_llm_calls=4,
         bridges=BridgesConfig(
             post_draft=BridgeBinding(enabled=True, canvas_id="gate")
         ),
     )
     assert scope.hooks_enabled is False
-    assert scope.max_turns == 4
+    assert scope.max_llm_calls == 4
     assert scope.bridges.post_draft.is_active() is True
+
+
+def test_session_config_accepts_legacy_max_turns_key():
+    from harness.session import SessionConfig
+
+    got = SessionConfig.from_dict({"session_id": "s", "max_turns": 9})
+    assert got.max_llm_calls == 9

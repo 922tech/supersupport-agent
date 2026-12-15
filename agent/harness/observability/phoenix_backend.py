@@ -115,6 +115,7 @@ def turn(
     user_id: str | None = None,
     tags: list[str] | None = None,
     name: str = "supersupport-turn",
+    turn_config: dict[str, Any] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """OpenInference session attrs + agent root span. Callbacks come from instrumentor."""
     tracer = _get_tracer()
@@ -134,7 +135,13 @@ def turn(
         return
 
     tag_list = list(tags or ["harness", "turn"])
-    meta = {"session_id": session_id, "user_text_preview": (user_text or "")[:500]}
+    turn_cfg = dict(turn_config or {})
+    # Nested object in metadata JSON (what Phoenix shows on LangGraph child spans).
+    meta: dict[str, Any] = {
+        "session_id": session_id,
+        "user_text_preview": (user_text or "")[:500],
+        "turn_config": turn_cfg,
+    }
     with using_attributes(
         session_id=session_id or "",
         user_id=user_id or "",
@@ -149,11 +156,19 @@ def turn(
             span.set_attribute(SpanAttributes.SESSION_ID, session_id or "")
             if user_id:
                 span.set_attribute(SpanAttributes.USER_ID, user_id)
+            input_payload = {
+                "user_text": user_text,
+                "session_id": session_id,
+                "turn_config": turn_cfg,
+            }
             span.set_attribute(
                 SpanAttributes.INPUT_VALUE,
-                json.dumps(
-                    {"user_text": user_text, "session_id": session_id}, default=str
-                )[:20_000],
+                json.dumps(input_payload, default=str)[:20_000],
+            )
+            # Root span often lacks LC metadata merge — set METADATA explicitly.
+            span.set_attribute(
+                SpanAttributes.METADATA,
+                json.dumps(meta, default=str)[:20_000],
             )
             try:
                 yield {
@@ -161,6 +176,8 @@ def turn(
                         "phoenix_session_id": session_id,
                         "phoenix_user_id": user_id or "",
                         "phoenix_tags": tag_list,
+                        # Flows onto LangGraph node spans via run.extra.metadata.
+                        "turn_config": turn_cfg,
                     },
                     "run_name": "supersupport-react",
                 }
@@ -269,6 +286,83 @@ def flush() -> None:
         _provider.force_flush()
     except Exception as exc:  # noqa: BLE001
         logger.warning("Phoenix flush failed: %s", exc)
+
+
+
+@contextmanager
+def bridge_call(
+    *,
+    phase: str,
+    agent_id: str = "",
+    session_id: str = "",
+    round: int = 1,
+    execution: str = "jit",
+    inputs: dict[str, Any] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Child span for an external bridge/hook call (AZM), under the current turn.
+
+    Yields a small recorder: call ``recorder["set_output"](payload)`` so Phoenix
+    gets ``OUTPUT_VALUE`` (bridge finals / feedback).
+    """
+    tracer = _get_tracer()
+    if tracer is None:
+        yield {"set_output": lambda _payload: None}
+        return
+    try:
+        from openinference.semconv.trace import (
+            OpenInferenceSpanKindValues,
+            SpanAttributes,
+        )
+    except Exception:  # noqa: BLE001
+        yield {"set_output": lambda _payload: None}
+        return
+
+    name = f"bridge.{phase or 'call'}"
+    logger.info(
+        "phoenix bridge_call span=%s agent_id=%s session_id=%s",
+        name,
+        agent_id,
+        session_id,
+    )
+    with tracer.start_as_current_span(name) as span:
+        try:
+            span.set_attribute(
+                SpanAttributes.OPENINFERENCE_SPAN_KIND,
+                OpenInferenceSpanKindValues.TOOL.value,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        meta = {
+            "phase": phase,
+            "agent_id": agent_id,
+            "session_id": session_id,
+            "round": round,
+            "execution": execution,
+        }
+        span.set_attribute(
+            SpanAttributes.METADATA,
+            json.dumps(meta, default=str)[:8_000],
+        )
+        if inputs is not None:
+            span.set_attribute(
+                SpanAttributes.INPUT_VALUE,
+                json.dumps(inputs, default=str, ensure_ascii=False)[:12_000],
+            )
+
+        def _set_output(payload: Any) -> None:
+            try:
+                span.set_attribute(
+                    SpanAttributes.OUTPUT_VALUE,
+                    json.dumps(payload, default=str, ensure_ascii=False)[:12_000],
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("phoenix bridge set_output failed", exc_info=True)
+
+        try:
+            yield {"set_output": _set_output}
+        except Exception as exc:
+            span.record_exception(exc)
+            raise
 
 
 def flush_async() -> None:

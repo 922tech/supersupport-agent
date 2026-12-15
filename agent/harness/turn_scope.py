@@ -106,6 +106,66 @@ def mcp_tools_as_jsonable(
     return {k: list(v) for k, v in dict(tools or {}).items()}
 
 
+def normalize_bound_mcp_tools(
+    value: Mapping[str, Any] | None,
+) -> dict[str, tuple[str, ...]]:
+    """Per-turn MCP tools to bind into the LLM tools= channel.
+
+    Shape: ``{server: [tool, ...]}`` only. Omit / null / ``{}`` → none bound.
+    ``"all"`` / ``"*"`` are rejected — binding must be an explicit name list.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(
+            "bound_mcp_tools must be a dict of server→[tool names], or omitted"
+        )
+    out: dict[str, tuple[str, ...]] = {}
+    for raw_server, raw_tools in value.items():
+        server = str(raw_server or "").strip()
+        if not server:
+            raise ValueError("bound_mcp_tools server names must be non-empty")
+        if server == "*":
+            raise ValueError('bound_mcp_tools does not support "*"')
+        if isinstance(raw_tools, str):
+            raise ValueError(
+                f'bound_mcp_tools[{server!r}] must be a list of tool names '
+                f'(not a string; "all" is not allowed for binding)'
+            )
+        if not isinstance(raw_tools, (list, tuple)):
+            raise ValueError(
+                f"bound_mcp_tools[{server!r}] must be a list of tool names"
+            )
+        names: list[str] = []
+        seen: set[str] = set()
+        for item in raw_tools:
+            tool = str(item or "").strip()
+            if not tool:
+                raise ValueError(
+                    f"bound_mcp_tools[{server!r}] tool names must be non-empty strings"
+                )
+            if tool == MCP_TOOLS_ALL:
+                raise ValueError(
+                    f'bound_mcp_tools[{server!r}] cannot include "all"; '
+                    "list concrete tool names"
+                )
+            if tool not in seen:
+                seen.add(tool)
+                names.append(tool)
+        if not names:
+            raise ValueError(
+                f"bound_mcp_tools[{server!r}] must list at least one tool name"
+            )
+        out[server] = tuple(names)
+    return out
+
+
+def bound_mcp_tools_as_jsonable(
+    tools: Mapping[str, tuple[str, ...]] | None,
+) -> dict[str, list[str]]:
+    return {k: list(v) for k, v in dict(tools or {}).items()}
+
+
 @dataclass(frozen=True)
 class TurnScope:
     """Explicit turn policy. Prefer this over new policy ContextVars."""
@@ -118,6 +178,8 @@ class TurnScope:
     mcp_tools: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: {"*": (MCP_TOOLS_ALL,)}
     )
+    # server → tool names to expose as native LLM tools (F2 / tools=)
+    bound_mcp_tools: dict[str, tuple[str, ...]] = field(default_factory=dict)
     mcp_headers: dict[str, str] = field(default_factory=dict)
     # Session MCP name→URL map for this turn (from session config).
     mcp_servers: dict[str, str] = field(default_factory=dict)
@@ -130,7 +192,7 @@ class TurnScope:
     # When False, skip before/after turn hooks (and pre_turn bridge).
     hooks_enabled: bool = True
     # ReAct recursion_limit for this turn; None → resolve from session/server.
-    max_turns: int | None = None
+    max_llm_calls: int | None = None
     # Ephemeral OpenAI-compatible model override for this turn (secret not persisted).
     llm: TurnLlmConfig | None = None
     # Caller persona / product system prompt for this turn (second SystemMessage).
@@ -143,6 +205,7 @@ class TurnScope:
             approval_mode=normalize_approval_mode(self.approval_mode),
             locale=normalize_locale(self.locale),
             mcp_tools=normalize_mcp_tools(self.mcp_tools),
+            bound_mcp_tools=normalize_bound_mcp_tools(self.bound_mcp_tools),
             mcp_headers={
                 str(k).strip(): str(v)
                 for k, v in dict(self.mcp_headers or {}).items()
@@ -157,7 +220,7 @@ class TurnScope:
             ltm_enabled=bool(self.ltm_enabled),
             bridges=BridgesConfig.from_mapping(self.bridges),
             hooks_enabled=bool(self.hooks_enabled),
-            max_turns=self.max_turns,
+            max_llm_calls=self.max_llm_calls,
             llm=(
                 None
                 if self.llm is None
@@ -165,6 +228,33 @@ class TurnScope:
             ),
             system_prompt=(self.system_prompt or "").strip(),
         )
+
+    def for_trace(self) -> dict[str, Any]:
+        """Incoming turn config for observability (secrets redacted; system_prompt clipped)."""
+        sp = self.system_prompt or ""
+        llm_payload: dict[str, Any] | None = None
+        if self.llm is not None:
+            raw = self.llm.model_dump(exclude_none=True)
+            if "secret" in raw and raw["secret"] is not None:
+                raw["secret"] = "[redacted]"
+            llm_payload = raw
+        return {
+            "approval_mode": str(self.approval_mode),
+            "locale": self.locale or "",
+            "mcp_tools": mcp_tools_as_jsonable(self.mcp_tools),
+            "bound_mcp_tools": bound_mcp_tools_as_jsonable(self.bound_mcp_tools),
+            "mcp_servers": dict(self.mcp_servers or {}),
+            "mcp_headers": {
+                str(k): "[redacted]" for k in dict(self.mcp_headers or {})
+            },
+            "memory_enabled": bool(self.memory_enabled),
+            "ltm_enabled": bool(self.ltm_enabled),
+            "bridges": self.bridges.to_dict(),
+            "hooks_enabled": bool(self.hooks_enabled),
+            "max_llm_calls": self.max_llm_calls,
+            "llm": llm_payload,
+            "system_prompt": sp[:10],
+        }
 
     def allows_all_mcp_tools(self) -> bool:
         star = self.mcp_tools.get("*")
@@ -183,11 +273,16 @@ class TurnScope:
         # exact server entry
         if srv and srv in self.mcp_tools:
             allowed = self.mcp_tools[srv]
-            return MCP_TOOLS_ALL in allowed or tool in allowed
-        # wildcard
-        star = self.mcp_tools.get("*")
-        if star is not None:
-            return MCP_TOOLS_ALL in star or tool in star
+            if MCP_TOOLS_ALL in allowed or tool in allowed:
+                return True
+        else:
+            # wildcard
+            star = self.mcp_tools.get("*")
+            if star is not None and (MCP_TOOLS_ALL in star or tool in star):
+                return True
+        # Bound native tools are always callable this turn.
+        if srv and srv in self.bound_mcp_tools:
+            return tool in self.bound_mcp_tools[srv]
         return False
 
 
@@ -312,6 +407,12 @@ def active_mcp_tools() -> dict[str, tuple[str, ...]]:
         return dict(scope.normalized().mcp_tools)
     return {"*": (MCP_TOOLS_ALL,)}
 
+def active_bound_mcp_tools() -> dict[str, tuple[str, ...]]:
+    scope = current_turn_scope.get()
+    if scope is None:
+        return {}
+    return dict(scope.normalized().bound_mcp_tools)
+
 
 def mcp_tool_allowed(server: str, tool_name: str) -> bool:
     scope = current_turn_scope.get()
@@ -341,13 +442,14 @@ def make_turn_scope(
     approval_mode: ApprovalMode | str | None = None,
     locale: str | None = None,
     mcp_tools: Mapping[str, Any] | str | None = None,
+    bound_mcp_tools: Mapping[str, Any] | None = None,
     mcp_headers: Mapping[str, str] | None = None,
     mcp_servers: Mapping[str, str] | None = None,
     memory_enabled: bool = True,
     ltm_enabled: bool = True,
     bridges: BridgesConfig | Mapping[str, Any] | None = None,
     hooks_enabled: bool = True,
-    max_turns: int | None = None,
+    max_llm_calls: int | None = None,
     llm: TurnLlmConfig | Mapping[str, Any] | None = None,
     system_prompt: str | None = None,
 ) -> TurnScope:
@@ -362,13 +464,14 @@ def make_turn_scope(
         approval_mode=normalize_approval_mode(mode),
         locale=normalize_locale(locale),
         mcp_tools=normalize_mcp_tools(mcp_tools),
+        bound_mcp_tools=normalize_bound_mcp_tools(bound_mcp_tools),
         mcp_headers=dict(mcp_headers or {}),
         mcp_servers=dict(mcp_servers or {}),
         memory_enabled=bool(memory_enabled),
         ltm_enabled=bool(ltm_enabled),
         bridges=BridgesConfig.from_mapping(bridges),
         hooks_enabled=bool(hooks_enabled),
-        max_turns=max_turns,
+        max_llm_calls=max_llm_calls,
         llm=TurnLlmConfig.from_mapping(llm),
         system_prompt=(system_prompt or "").strip(),
     ).normalized()

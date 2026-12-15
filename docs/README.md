@@ -4,6 +4,7 @@
 |-----|--------|
 | [harness-class-diagram.md](./harness-class-diagram.md) | Harness types, outbox workers, storage |
 | [harness-graph.md](./harness-graph.md) | LangGraph ReAct loop + core / MCP tools |
+| [bridge-azm-contract.md](./bridge-azm-contract.md) | Bridge hooks I/O + AzmAgentClient / ragflow_sdk |
 | [history-and-memory.md](./history-and-memory.md) | History, checkpoints, session notes, LTM |
 | [context-floors.md](./context-floors.md) | Prefix-cache-friendly F0–F6 assembly |
 | [voice-streaming.md](./voice-streaming.md) | Panel ↔ Nest ↔ harness audio/text streams |

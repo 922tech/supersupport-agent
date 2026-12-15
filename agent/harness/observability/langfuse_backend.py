@@ -317,6 +317,7 @@ def turn(
     user_text: str,
     user_id: str | None = None,
     tags: list[str] | None = None,
+    turn_config: dict[str, Any] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """One observation + callback config for a full agent turn (LLM + tools + judge).
 
@@ -336,7 +337,12 @@ def turn(
 
     client = get_client()
     tags = tags or ["harness", "turn"]
-    turn_input = {"user_text": user_text, "session_id": session_id}
+    turn_cfg = dict(turn_config or {})
+    turn_input: dict[str, Any] = {
+        "user_text": user_text,
+        "session_id": session_id,
+        "turn_config": turn_cfg,
+    }
     trace_id = Langfuse.create_trace_id()
 
     with client.start_as_current_observation(
@@ -344,7 +350,7 @@ def turn(
         name="supersupport-turn",
         trace_context={"trace_id": trace_id},
         input=turn_input,
-        metadata={"session_id": session_id},
+        metadata={"session_id": session_id, "turn_config": turn_cfg},
     ) as root:
         handler = make_handler(
             update_trace=False,
@@ -360,6 +366,7 @@ def turn(
                 "langfuse_session_id": session_id,
                 "langfuse_user_id": user_id or "",
                 "langfuse_tags": tags,
+                "turn_config": turn_cfg,
             },
         }
 
@@ -530,6 +537,60 @@ def set_output(config: dict[str, Any], *, reply: str) -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("Langfuse set_turn_output failed: %s", exc)
     # Flush happens in turn finally — avoid a second force_flush.
+
+
+@contextmanager
+def bridge_call(
+    *,
+    phase: str,
+    agent_id: str = "",
+    session_id: str = "",
+    round: int = 1,
+    execution: str = "jit",
+    inputs: dict | None = None,
+):
+    """Nest a tool observation under the current Langfuse turn span."""
+    name = f"bridge.{phase or 'call'}"
+    logger.info(
+        "langfuse bridge_call span=%s agent_id=%s session_id=%s",
+        name,
+        agent_id,
+        session_id,
+    )
+    noop = {"set_output": lambda _payload: None}
+    if not enabled():
+        yield noop
+        return
+    try:
+        from langfuse import get_client
+
+        client = get_client()
+        meta = {
+            "phase": phase,
+            "agent_id": agent_id,
+            "session_id": session_id,
+            "round": round,
+            "execution": execution,
+        }
+        with client.start_as_current_observation(
+            as_type="tool",
+            name=name,
+            input=inputs,
+            metadata=meta,
+        ) as obs:
+            def _set_output(payload):
+                try:
+                    obs.update(output=payload)
+                except Exception:  # noqa: BLE001
+                    logger.warning("langfuse bridge set_output failed", exc_info=True)
+
+            yield {"set_output": _set_output}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Langfuse bridge_call failed; continuing without span: %s", exc
+        )
+        yield noop
+
 
 
 def flush() -> None:

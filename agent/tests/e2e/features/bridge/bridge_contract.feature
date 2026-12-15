@@ -104,7 +104,7 @@ Feature: Agent bridge contract edge cases
     Then the bridge inputs JSON has keys:
       | key         |
       | round       |
-      | max_rounds  |
+      | max_feedback_calls  |
       | phase       |
       | session_id  |
       | user_text   |

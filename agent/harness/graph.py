@@ -21,7 +21,7 @@ from harness.hitl import ConfirmationRequired, PendingConfirmation
 
 from harness.config import get_settings
 from harness.judge import AnswerJudge, JudgeVerdict
-from harness.prompts import SYSTEM_PROMPT_NO_TOOLS
+from harness.prompts import SYSTEM_PROMPT_NO_TOOLS, turn_budget_parts
 from harness.live_tts import LiveTtsBridge
 from harness.usage import (
     estimate_message_tokens,
@@ -37,7 +37,12 @@ from harness.runtime import (
 )
 from harness.context import ContextManager
 from harness.llm import OpenRouterChatFactory
-from harness.observability import observe_turn, record_turn_context, set_turn_output
+from harness.observability import (
+    observe_bridge,
+    observe_turn,
+    record_turn_context,
+    set_turn_output,
+)
 from harness.clients import (
     get_checkpoint_repo,
     get_history_repo,
@@ -170,10 +175,20 @@ class SupportAgentGraph:
         scope = get_turn_scope()
         binding = None if scope is None else scope.bridges.post_draft
         if binding is None or not binding.is_active():
+            logger.info(
+                "post_draft bridge skip active=%s canvas_id=%r",
+                False if binding is None else binding.is_active(),
+                "" if binding is None else binding.canvas_id,
+            )
             return {"bridge_continue": False}
+        logger.info(
+            "post_draft bridge start canvas_id=%s round=%s",
+            binding.canvas_id,
+            int(state.get("bridge_round") or 1),
+        )
 
         round_i = int(state.get("bridge_round") or 1)
-        max_rounds = max(1, int(binding.max_rounds or 1))
+        max_feedback_calls = max(1, int(binding.max_feedback_calls or 1))
         draft = (state.get("reply") or "").strip()
         if not draft:
             msgs = state.get("messages") or []
@@ -193,7 +208,7 @@ class SupportAgentGraph:
         )
         bridge_input = BridgeInput(
             round=round_i,
-            max_rounds=max_rounds,
+            max_feedback_calls=max_feedback_calls,
             phase="post_draft",
             session_id=str(state.get("session_id") or ""),
             user_text=str(state.get("user_text") or ""),
@@ -221,13 +236,25 @@ class SupportAgentGraph:
         )
         set_bridge_handle(handle)
         try:
-            out: BridgeOutput = get_agent_bridge().run(
-                binding.canvas_id,
-                bridge_input,
-                stream=True,
-                on_event=_on_event,
-                execution=binding.execution,
-            )
+            with observe_bridge(
+                phase="post_draft",
+                agent_id=binding.canvas_id,
+                session_id=str(state.get("session_id") or ""),
+                round=round_i,
+                execution=str(binding.execution),
+                inputs=bridge_input.to_inputs(),
+            ) as bridge_obs:
+                out: BridgeOutput = get_agent_bridge().run(
+                    binding.canvas_id,
+                    bridge_input,
+                    stream=True,
+                    on_event=_on_event,
+                    execution=binding.execution,
+                )
+                try:
+                    bridge_obs["set_output"](out.model_dump())
+                except Exception:  # noqa: BLE001
+                    logger.warning("post_draft bridge set_output failed", exc_info=True)
         except Exception:  # noqa: BLE001
             logger.exception("post_draft bridge failed; accepting draft")
             return {"bridge_continue": False, "bridge_round": round_i}
@@ -257,7 +284,7 @@ class SupportAgentGraph:
                 upd["bridge_workflow_run_id"] = run_id
             return upd
 
-        if round_i >= max_rounds:
+        if round_i >= max_feedback_calls:
             emit_status("Continuing with the current draft…")
             upd = {
                 "bridge_continue": False,
@@ -417,12 +444,20 @@ class SupportAgentGraph:
                 )
                 if draft:
                     note += f"\nPrevious draft:\n{draft}\n"
-                # Insert before the final user HumanMessage.
-                if lc_messages and lc_messages[-1].__class__.__name__ == "HumanMessage":
+                # Insert before the roof HumanMessage (F6 may trail after it).
+                roof_i = next(
+                    (
+                        i
+                        for i in range(len(lc_messages) - 1, -1, -1)
+                        if lc_messages[i].__class__.__name__ == "HumanMessage"
+                    ),
+                    None,
+                )
+                if roof_i is not None:
                     lc_messages = [
-                        *lc_messages[:-1],
+                        *lc_messages[:roof_i],
                         SystemMessage(content=note),
-                        lc_messages[-1],
+                        *lc_messages[roof_i:],
                     ]
                 else:
                     lc_messages = [*lc_messages, SystemMessage(content=note)]
@@ -455,6 +490,41 @@ class SupportAgentGraph:
                     "previous_draft": "",
                 }
 
+
+        # Call-local turn-budget note (not persisted into state messages).
+        # Prefer scope.max_llm_calls; recursion_limit is 2× that (agent + tools).
+        from harness.turn_scope import get_turn_scope
+
+        llm_cap = None
+        scope = get_turn_scope()
+        if scope is not None and scope.max_llm_calls is not None:
+            try:
+                if int(scope.max_llm_calls) > 0:
+                    llm_cap = int(scope.max_llm_calls)
+            except (TypeError, ValueError):
+                llm_cap = None
+        if llm_cap is None and config is not None:
+            try:
+                rl = config.get("recursion_limit")
+                if rl is not None and int(rl) > 0:
+                    llm_cap = max(1, int(rl) // 2)
+            except (TypeError, ValueError, AttributeError):
+                llm_cap = None
+
+        allow_tools = True
+        if llm_cap is not None:
+            prior_llm = sum(
+                1
+                for m in (state.get("messages") or [])
+                if isinstance(m, AIMessage)
+            )
+            budget_note, allow_tools = turn_budget_parts(
+                current=prior_llm + 1,
+                max_llm_calls=int(llm_cap),
+            )
+            if budget_note:
+                lc_messages = [*lc_messages, SystemMessage(content=budget_note)]
+
         # Live context fill before this LLM round (tiktoken vs budget_total).
         from harness.config import get_settings
 
@@ -462,7 +532,9 @@ class SupportAgentGraph:
             context_used=estimate_message_tokens(lc_messages),
             context_budget=int(get_settings().budget_total),
         )
-        result, streamed, tts = self._stream_llm(lc_messages, config=config)
+        result, streamed, tts = self._stream_llm(
+            lc_messages, config=config, allow_tools=allow_tools
+        )
 
         reply = ""
         if isinstance(result, AIMessage):
@@ -494,21 +566,32 @@ class SupportAgentGraph:
         }
 
     def _tools_for_turn(self):
-        """Core tools filtered by session memory flag (MCP still via meta-tools)."""
+        """Core tools + optional bound MCP tools (native F2 / tools=)."""
+        from harness.tools.bound_mcp import build_bound_mcp_tools
         from harness.turn_scope import get_turn_scope
 
         memory_on = True
+        bound: dict = {}
         scope = get_turn_scope()
         if scope is not None:
             memory_on = bool(scope.memory_enabled)
-        return get_agent_tools(memory_enabled=memory_on)
+            bound = dict(scope.bound_mcp_tools or {})
+        tools = list(get_agent_tools(memory_enabled=memory_on))
+        if bound:
+            tools.extend(build_bound_mcp_tools(bound))
+        return tools
 
-    def _llm_for_turn(self):
-        tools = self._tools_for_turn()
+    def _llm_for_turn(self, *, allow_tools: bool = True):
         from harness.turn_scope import get_turn_scope
 
         scope = get_turn_scope()
         turn_llm = None if scope is None else scope.llm
+        if not allow_tools:
+            # Final budget call: unbound model so tool_calls cannot be emitted.
+            if turn_llm is not None:
+                return self._llm_factory.create(tools=None, turn_llm=turn_llm), []
+            return self._llm_factory.create(tools=None), []
+        tools = self._tools_for_turn()
         if turn_llm is not None:
             return self._llm_factory.create(tools=tools, turn_llm=turn_llm), tools
         # Reuse the pre-bound LLM when the full core set is active.
@@ -520,12 +603,14 @@ class SupportAgentGraph:
         self,
         lc_messages: list,
         config: RunnableConfig | None,
+        *,
+        allow_tools: bool = True,
     ) -> tuple[AIMessage, bool, LiveTtsBridge]:
         """Stream tokens + sentence TTS; return AIMessage for graph routing."""
         accumulated: AIMessageChunk | None = None
         streamed = False
         tts = LiveTtsBridge(enabled=bool(tts_enabled.get()))
-        llm, _tools = self._llm_for_turn()
+        llm, _tools = self._llm_for_turn(allow_tools=allow_tools)
         last_in = 0
         last_out = 0
         last_cost = 0.0
@@ -682,21 +767,26 @@ class SupportAgentGraph:
         user_text: str,
         *,
         user_id: str = "",
-        max_turns: int | None = None,
+        max_llm_calls: int | None = None,
+        obs_config: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """Single ReAct turn. Returns (reply, final state) for outbox persistence."""
+        """Single ReAct turn. Returns (reply, final state) for outbox persistence.
+
+        When ``obs_config`` is provided (TurnService already opened ``observe_turn``
+        so pre_turn can nest under the same root), reuse it — do not open a nested
+        turn span.
+        """
         settings = get_settings()
         uid = (user_id or "").strip()
-        with observe_turn(
-            session_id=session_id,
-            user_text=user_text,
-            user_id=uid,
-        ) as obs_config:
-            round_cfg = dict(obs_config or {})
+        from harness.turn_scope import get_turn_scope
+
+        def _run_with_obs(obs: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            round_cfg = dict(obs or {})
             if round_cfg:
                 round_cfg["run_name"] = "react-round-1"
-            if max_turns is not None:
-                round_cfg["recursion_limit"] = int(max_turns)
+            if max_llm_calls is not None:
+                # agent + tools nodes per LLM call
+                round_cfg["recursion_limit"] = max(1, int(max_llm_calls)) * 2
             from harness.turn_scope import get_turn_bridge_runtime
 
             init_state: dict[str, Any] = {
@@ -729,16 +819,29 @@ class SupportAgentGraph:
                         c = m.content
                         reply = c.strip() if isinstance(c, str) else str(c)
                         break
-            set_turn_output(obs_config, reply=reply)
+            set_turn_output(obs, reply=reply)
             return reply, dict(out or {})
 
+        if obs_config is not None:
+            return _run_with_obs(dict(obs_config))
+
+        _scope = get_turn_scope()
+        _turn_cfg = _scope.for_trace() if _scope is not None else {}
+        with observe_turn(
+            session_id=session_id,
+            user_text=user_text,
+            user_id=uid,
+            turn_config=_turn_cfg,
+        ) as fresh_obs:
+            return _run_with_obs(dict(fresh_obs or {}))
+
             # --- judge loop (disabled) ---
-            # max_rounds = max(1, int(settings.judge_max_rounds))
+            # max_feedback_calls = max(1, int(settings.judge_max_rounds))
             # judge_feedback = ""
             # previous_draft = ""
             # last_reply = ""
             # last_verdict = None
-            # for round_i in range(1, max_rounds + 1):
+            # for round_i in range(1, max_feedback_calls + 1):
             #     ... invoke react ...
             #     verdict = self._judge.evaluate(...)
             #     if verdict.approved: return reply
@@ -757,14 +860,27 @@ class SupportAgentGraph:
         """Resume ReAct after HITL approve/reject ToolMessage is appended."""
         settings = get_settings()
         uid = (user_id or "").strip()
+        from harness.turn_scope import get_turn_scope
+
+        _scope = get_turn_scope()
+        _turn_cfg = _scope.for_trace() if _scope is not None else {}
         with observe_turn(
             session_id=session_id,
             user_text=user_text,
             user_id=uid,
+            turn_config=_turn_cfg,
         ) as obs_config:
             round_cfg = dict(obs_config or {})
             if round_cfg:
                 round_cfg["run_name"] = "react-resume"
+            if _scope is not None and _scope.max_llm_calls is not None:
+                try:
+                    if int(_scope.max_llm_calls) > 0:
+                        round_cfg["recursion_limit"] = max(
+                            1, int(_scope.max_llm_calls)
+                        ) * 2
+                except (TypeError, ValueError):
+                    pass
             inv: dict[str, Any] = {
                 "session_id": session_id,
                 "user_id": uid,
@@ -835,8 +951,16 @@ class SupportAgentGraph:
                 f"Rejected draft:\n{draft_reply}\n"
             )
         )
-        if messages and messages[-1].__class__.__name__ == "HumanMessage":
-            messages = [*messages[:-1], judge_note, messages[-1]]
+        roof_i = next(
+            (
+                i
+                for i in range(len(messages) - 1, -1, -1)
+                if messages[i].__class__.__name__ == "HumanMessage"
+            ),
+            None,
+        )
+        if roof_i is not None:
+            messages = [*messages[:roof_i], judge_note, *messages[roof_i:]]
         else:
             messages = [*messages, judge_note]
 

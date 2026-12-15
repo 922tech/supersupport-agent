@@ -7,7 +7,7 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +21,7 @@ class BridgeContextConfig(BaseModel):
 
 
 BRIDGE_N_LAST_TURNS_MAX = 32
-BRIDGE_MAX_ROUNDS_MAX = 16
+BRIDGE_MAX_FEEDBACK_CALLS_MAX = 16
 PreTurnOnReject = Literal["continue", "abort_turn"]
 # jit = foreground SSE (agents/chat/completions); workflow_run = background Conductor dispatch + wait.
 BridgeExecution = Literal["jit", "workflow_run"]
@@ -30,13 +30,16 @@ BridgeExecution = Literal["jit", "workflow_run"]
 class BridgeBinding(BaseModel):
     """One external-reasoning binding (pre_turn or post_draft)."""
 
-    model_config = {"extra": "ignore"}
+    model_config = {"extra": "ignore", "populate_by_name": True}
 
     enabled: bool = False
     canvas_id: str = ""
     # Foreground (jit) vs background (workflow-runs + poll).
     execution: BridgeExecution = "jit"
-    max_rounds: int = 1
+    max_feedback_calls: int = Field(
+        default=1,
+        validation_alias=AliasChoices("max_feedback_calls", "max_rounds"),
+    )
     on_reject: PreTurnOnReject = "continue"
     context: BridgeContextConfig = Field(default_factory=BridgeContextConfig)
 
@@ -139,14 +142,14 @@ def _clamp_binding(binding: BridgeBinding) -> BridgeBinding:
             "bridge n_last_turns=%s clamped to %s", n, BRIDGE_N_LAST_TURNS_MAX
         )
         n = BRIDGE_N_LAST_TURNS_MAX
-    rounds = int(binding.max_rounds or 1)
+    rounds = int(binding.max_feedback_calls or 1)
     if rounds < 1:
         rounds = 1
-    if rounds > BRIDGE_MAX_ROUNDS_MAX:
+    if rounds > BRIDGE_MAX_FEEDBACK_CALLS_MAX:
         logger.info(
-            "bridge max_rounds=%s clamped to %s", rounds, BRIDGE_MAX_ROUNDS_MAX
+            "bridge max_feedback_calls=%s clamped to %s", rounds, BRIDGE_MAX_FEEDBACK_CALLS_MAX
         )
-        rounds = BRIDGE_MAX_ROUNDS_MAX
+        rounds = BRIDGE_MAX_FEEDBACK_CALLS_MAX
     include = tuple(
         str(x).strip().lower()
         for x in (binding.context.include or ())
@@ -156,7 +159,7 @@ def _clamp_binding(binding: BridgeBinding) -> BridgeBinding:
     execution = binding.execution if binding.execution in ("jit", "workflow_run") else "jit"
     return binding.model_copy(
         update={
-            "max_rounds": rounds,
+            "max_feedback_calls": rounds,
             "on_reject": on_reject,
             "execution": execution,
             "canvas_id": (binding.canvas_id or "").strip(),
@@ -343,8 +346,13 @@ def pack_bridge_context(
 class BridgeInput(BaseModel):
     """Harness → external agent (POST /agents/chat/completions inputs)."""
 
+    model_config = {"extra": "ignore", "populate_by_name": True}
+
     round: int = 1
-    max_rounds: int = 1
+    max_feedback_calls: int = Field(
+        default=1,
+        validation_alias=AliasChoices("max_feedback_calls", "max_rounds"),
+    )
     phase: BridgePhase = "post_draft"
     session_id: str = ""
     user_text: str = ""
@@ -354,7 +362,7 @@ class BridgeInput(BaseModel):
     def to_inputs(self) -> dict[str, Any]:
         return {
             "round": int(self.round),
-            "max_rounds": int(self.max_rounds),
+            "max_feedback_calls": int(self.max_feedback_calls),
             "phase": self.phase,
             "session_id": self.session_id,
             "user_text": self.user_text,
@@ -391,6 +399,15 @@ class BridgeOutput(BaseModel):
             return cls(approved=True, feedback=payload, raw={"value": payload})
         raw = dict(payload)
         candidate = raw
+        # AZM jit often wraps finals as {event, data: {content|structured|...}}
+        data = raw.get("data")
+        if isinstance(data, dict) and (
+            "content" in data
+            or "structured" in data
+            or "approved" in data
+            or "feedback" in data
+        ):
+            candidate = data
         for key in ("structured", "bridge", "data", "output"):
             nested = raw.get(key)
             if isinstance(nested, dict) and (
@@ -400,11 +417,25 @@ class BridgeOutput(BaseModel):
             ):
                 candidate = nested
                 break
+        def _feedback_from(d: dict) -> Any:
+            fb = d.get("feedback")
+            if fb is not None and str(fb).strip() != "":
+                return fb
+            for alt in ("content", "message", "text", "output"):
+                v = d.get(alt)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+                if v is not None and not isinstance(v, (dict, list)):
+                    s = str(v).strip()
+                    if s:
+                        return s
+            return fb
+
         if "approved" not in candidate:
             logger.warning("bridge final missing approved; treating as approved")
             return cls(
                 approved=True,
-                feedback=candidate.get("feedback"),
+                feedback=_feedback_from(candidate),
                 persist_history=bool(candidate.get("persist_history", False)),
                 history_content=_as_opt_str(candidate.get("history_content")),
                 raw=raw,
@@ -415,7 +446,7 @@ class BridgeOutput(BaseModel):
             approved = True
         return cls(
             approved=approved,
-            feedback=candidate.get("feedback"),
+            feedback=_feedback_from(candidate),
             persist_history=bool(candidate.get("persist_history", False)),
             history_content=_as_opt_str(candidate.get("history_content")),
             raw=raw,
@@ -568,12 +599,14 @@ class AzmAgentBridgeClient(AgentBridgeClient):
                     inputs=inputs,
                     on_event=on_event,
                 )
+            # Never pass harness session_id into AZM jit_run — those ids are not
+            # AZM chat sessions and the API returns code 103 (no permission).
             if stream:
                 return self._run_stream(
                     aid,
                     inputs=inputs,
                     query=query,
-                    session_id=bridge_input.session_id or None,
+                    session_id=None,
                     user_id=user_id,
                     on_event=on_event,
                 )
@@ -581,7 +614,7 @@ class AzmAgentBridgeClient(AgentBridgeClient):
                 aid,
                 query=query,
                 inputs=inputs,
-                session_id=bridge_input.session_id or None,
+                session_id=None,
                 stream=False,
                 user_id=user_id,
             )
@@ -608,9 +641,22 @@ class AzmAgentBridgeClient(AgentBridgeClient):
         """Background path: POST workflow-runs then poll wait_run for final."""
         try:
             handle = self._client.run_workflow(agent_id, inputs=inputs)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             logger.exception("Azm workflow_run dispatch failed agent_id=%s", agent_id)
-            return BridgeOutput(approved=True, raw={"error": "workflow_dispatch_failed"})
+            detail = str(exc)
+            status = getattr(exc, "status_code", None)
+            return BridgeOutput(
+                approved=True,
+                raw={
+                    "error": "workflow_dispatch_failed",
+                    "detail": detail,
+                    "status_code": status,
+                    "hint": (
+                        "workflow-runs 404 usually means this canvas has no WF engine "
+                        "dispatch route — use execution=jit for Message/chat canvases"
+                    ),
+                },
+            )
         if not isinstance(handle, dict):
             handle = {"data": handle}
         run_id = (
@@ -696,29 +742,84 @@ class AzmAgentBridgeClient(AgentBridgeClient):
         )
         last_structured: Any = None
         last_content: Any = None
+        last_error: dict[str, Any] | None = None
+        n_events = 0
+        event_counts: dict[str, int] = {}
+
+        def _keep_content(value: Any) -> None:
+            nonlocal last_content
+            if value is None:
+                return
+            if isinstance(value, str) and not value.strip():
+                return
+            last_content = value
+
+        def _keep_structured(value: Any) -> None:
+            nonlocal last_structured
+            if value is None:
+                return
+            if isinstance(value, str) and not value.strip():
+                return
+            last_structured = value
+
         for ev in events:
             if self._abort:
                 logger.info("bridge stream aborted locally agent_id=%s", agent_id)
                 break
             if not isinstance(ev, dict):
                 continue
+            n_events += 1
+            et = str(ev.get("event") or ev.get("type") or "unknown")
+            event_counts[et] = event_counts.get(et, 0) + 1
             if on_event is not None:
                 try:
                     on_event(ev)
                 except Exception:  # noqa: BLE001
                     logger.exception("bridge on_event failed")
-            if "structured" in ev:
-                last_structured = ev.get("structured")
-            if "content" in ev:
-                last_content = ev.get("content")
+            # Envelope error (e.g. code 103 permission) — keep going but record.
+            if "code" in ev and ev.get("code") not in (0, None, "0"):
+                last_error = {
+                    "code": ev.get("code"),
+                    "message": ev.get("message"),
+                }
+                logger.warning(
+                    "bridge stream envelope error agent_id=%s code=%s msg=%s",
+                    agent_id,
+                    ev.get("code"),
+                    ev.get("message"),
+                )
+                continue
+            _keep_structured(ev.get("structured"))
+            _keep_content(ev.get("content"))
             data = ev.get("data")
             if isinstance(data, dict):
-                if "structured" in data:
-                    last_structured = data.get("structured")
-                if "content" in data:
-                    last_content = data.get("content")
+                _keep_structured(data.get("structured"))
+                _keep_content(data.get("content"))
+                # workflow_finished style: outputs may be the final text
+                outs = data.get("outputs")
+                if isinstance(outs, str):
+                    _keep_content(outs.strip())
+                elif isinstance(outs, dict):
+                    _keep_structured(outs.get("structured"))
+                    _keep_content(outs.get("content"))
+                    # some canvases nest the bridge final under outputs
+                    if "approved" in outs or "feedback" in outs:
+                        _keep_structured(outs)
         if last_structured is not None:
             return BridgeOutput.from_payload(last_structured)
         if isinstance(last_content, (dict, str)):
             return BridgeOutput.from_payload(last_content)
-        return BridgeOutput(approved=True, raw={"stream_empty": True})
+        raw: dict[str, Any] = {
+            "stream_empty": True,
+            "n_events": n_events,
+            "event_counts": event_counts,
+        }
+        if last_error is not None:
+            raw["error"] = last_error
+        logger.warning(
+            "bridge stream empty agent_id=%s n_events=%s counts=%s",
+            agent_id,
+            n_events,
+            event_counts,
+        )
+        return BridgeOutput(approved=True, raw=raw)

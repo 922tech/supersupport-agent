@@ -85,7 +85,7 @@ class ContextManager:
 
     Floor order (prefix-cache friendly), sent first → last:
       F0 system prompt → F1 USER.md/AGENT.md → F3 start msgs → F4 compress note →
-      F5 middle+tail msgs (tool outputs as stubs) → F6 LTM+datetime → roof user_text
+      F5 middle+tail msgs (tool outputs as stubs) → roof user_text → F6 LTM+datetime
     Tool schemas (F2) stay on the API tools= channel, not in this list.
     """
 
@@ -343,9 +343,12 @@ class ContextManager:
             "user_text": user_text,
         }
         messages = self.to_llm_messages(state)
-        if not include_roof and messages and isinstance(messages[-1], HumanMessage):
-            # live session already has the current user utterance in chat_ctx
-            messages = messages[:-1]
+        if not include_roof and messages:
+            # Drop roof HumanMessage; keep trailing F6 (datetime/LTM) if present.
+            for i in range(len(messages) - 1, -1, -1):
+                if isinstance(messages[i], HumanMessage):
+                    messages = messages[:i] + messages[i + 1 :]
+                    break
         text = self._messages_to_instruction_text(messages)
         if max_chars is not None and len(text) > max_chars:
             text = text[: max_chars - 20].rstrip() + "\n…[truncated]"
@@ -372,7 +375,7 @@ class ContextManager:
         return "\n\n".join(p for p in parts if p and str(p).strip())
 
     def to_llm_messages(self, state: AgentState) -> list[BaseMessage]:
-        """F0 → F1 → F3 → F4 → F5 → F6 → roof (prefix-stable left, volatile right)."""
+        """F0 → F1 → F3 → F4 → F5 → roof → F6 (prefix-stable left, volatile right)."""
         out: list[BaseMessage] = []
         session_id = state.get("session_id") or ""
 
@@ -441,17 +444,6 @@ class ContextManager:
         out.extend(self._groups_to_messages(middle_g, stub_tools=True))
         out.extend(self._groups_to_messages(tail_g, stub_tools=True))
 
-        # F6 — volatile per-turn (after history so stable prefix can cache)
-        volatile: list[str] = []
-        ltm = (state.get("ltm") or "").strip()
-        if ltm:
-            volatile.append("[Long-term memory]\n" + ltm)
-        datetime_line = (state.get("datetime_line") or "").strip()
-        if datetime_line:
-            volatile.append(datetime_line)
-        if volatile:
-            out.append(SystemMessage(content="\n\n".join(volatile)))
-
         # Ephemeral hook inject (this turn only; not persisted to history)
         patch = get_active_patch()
         if patch is not None:
@@ -464,6 +456,17 @@ class ContextManager:
 
         # Roof — current user
         out.append(HumanMessage(content=state.get("user_text") or ""))
+
+        # F6 — volatile trailer after roof so hist+user stay prefix-cacheable
+        volatile: list[str] = []
+        ltm = (state.get("ltm") or "").strip()
+        if ltm:
+            volatile.append("[Long-term memory]\n" + ltm)
+        datetime_line = (state.get("datetime_line") or "").strip()
+        if datetime_line:
+            volatile.append(datetime_line)
+        if volatile:
+            out.append(SystemMessage(content="\n\n".join(volatile)))
         return out
 
 

@@ -13,6 +13,7 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import StreamingResponse
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -37,9 +38,9 @@ from harness.enums import (  # noqa: E402
 )
 from harness.config import (  # noqa: E402
     DEFAULT_MAX_MESSAGES,
-    DEFAULT_MAX_TURNS,
+    DEFAULT_MAX_LLM_CALLS,
     MAX_MESSAGES_LIMIT,
-    MAX_TURNS_LIMIT,
+    MAX_LLM_CALLS_LIMIT,
 )
 from harness.turn import TurnResult, get_turn_service, handle_turn  # noqa: E402
 from harness.cipher import mcp_headers_from_sealed  # noqa: E402
@@ -61,7 +62,8 @@ API_DESCRIPTION = """HTTP harness for text turns, HITL resume, session bootstrap
 **Session bootstrap (`POST /v1/sessions`)**
 - `system_prompt` — F0 system prompt for the whole session
 - `mcp_servers` — `{name: http(s) URL}` registry (credentials are per-turn, never here)
-- Cap / memory: `max_messages`, `memory_enabled`, `ltm_enabled`, `max_turns`
+- `bound_mcp_tools` — `{server: [tools]}` MCP tools bound as native LLM tools (`tools=` / F2)
+- Cap / memory: `max_messages`, `memory_enabled`, `ltm_enabled`, `max_llm_calls`
 - History compression: `compress_prompt` + `compress` (`preamble` / `fresh` / `update` / `sections` / `handoff`)
 - Mid-turn checkpoints: `mid_turn_checkpoint_every_n`, `mid_turn_checkpoint_min_interval_s`
 - External reasoning: `bridges` (`pre_turn` / `post_draft`) + default `hooks_enabled`
@@ -230,6 +232,69 @@ class McpTools(
         }
 
 
+class BoundMcpTools(RootModel[dict[str, list[str]] | None]):
+    """Per-turn MCP tools to bind as native LLM tools (F2 / tools=).
+
+    Accepted shapes:
+    - omit / `null` / `{}` → none bound (meta-tools only)
+    - `{"server": ["tool_a", "tool_b"]}` → those tools appear beside core tools
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {"ecommerce": ["run_kql"]},
+                {"intro-calls": ["book_slot", "list_slots"]},
+                {},
+            ]
+        }
+    )
+
+    root: dict[str, list[str]] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _validate(cls, v: object) -> object:
+        from harness.turn_scope import normalize_bound_mcp_tools
+
+        if v is None or type(v).__name__ == "PydanticUndefinedType":
+            normalize_bound_mcp_tools(None)
+            return None
+        normalize_bound_mcp_tools(v)  # type: ignore[arg-type]
+        return v
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, core_schema: Any, handler: Any
+    ) -> dict[str, Any]:
+        return {
+            "title": "BoundMcpTools",
+            "description": (
+                "Per-turn MCP tools bound into the LLM tools= channel. "
+                "Omit/null/{} = none; "
+                '`{"server":["tool",...]}` only (no "all").'
+            ),
+            "anyOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "minItems": 1,
+                        "uniqueItems": True,
+                    },
+                },
+                {"type": "null"},
+            ],
+            "examples": [
+                {"ecommerce": ["run_kql"]},
+                {"intro-calls": ["book_slot", "list_slots"]},
+                {},
+            ],
+        }
+
+
+
 class BridgeContextIn(BaseModel):
     """Which recent history the external canvas receives for this binding."""
 
@@ -278,13 +343,14 @@ class BridgeBindingIn(BaseModel):
     """
 
     model_config = ConfigDict(
+        populate_by_name=True,
         json_schema_extra={
             "examples": [
                 {
                     "enabled": True,
                     "canvas_id": "canvas_precheck_v1",
                     "execution": "jit",
-                    "max_rounds": 1,
+                    "max_feedback_calls": 1,
                     "on_reject": "abort_turn",
                     "context": {
                         "n_last_turns": 4,
@@ -295,7 +361,7 @@ class BridgeBindingIn(BaseModel):
                     "enabled": False,
                     "canvas_id": "",
                     "execution": "jit",
-                    "max_rounds": 1,
+                    "max_feedback_calls": 1,
                     "on_reject": "continue",
                     "context": {
                         "n_last_turns": 6,
@@ -331,15 +397,16 @@ class BridgeBindingIn(BaseModel):
         ),
         examples=["jit", "workflow_run"],
     )
-    max_rounds: int = Field(
+    max_feedback_calls: int = Field(
         default=1,
         ge=1,
         le=16,
         description=(
-            "Max external reasoning rounds allowed for this binding in one "
-            "invocation (bridge-side loop budget)."
+            "Max bridge feedback calls (reject→revise) allowed for this binding "
+            "in one turn."
         ),
         examples=[1, 2],
+        validation_alias=AliasChoices("max_feedback_calls", "max_rounds"),
     )
     on_reject: Literal["continue", "abort_turn"] = Field(
         default="continue",
@@ -371,7 +438,7 @@ class BridgesConfigIn(BaseModel):
                         "enabled": True,
                         "canvas_id": "canvas_precheck_v1",
                         "execution": "jit",
-                        "max_rounds": 1,
+                        "max_feedback_calls": 1,
                         "on_reject": "abort_turn",
                         "context": {
                             "n_last_turns": 4,
@@ -382,7 +449,7 @@ class BridgesConfigIn(BaseModel):
                         "enabled": True,
                         "canvas_id": "canvas_revise_v2",
                         "execution": "workflow_run",
-                        "max_rounds": 2,
+                        "max_feedback_calls": 2,
                         "on_reject": "continue",
                         "context": {
                             "n_last_turns": 6,
@@ -431,7 +498,7 @@ class TurnRequest(BaseModel):
                     "mcp_key_alias": "voice-1",
                     "mcp_credentials": "<base64-sealed-headers-json>",
                     "speak": True,
-                    "max_turns": DEFAULT_MAX_TURNS,
+                    "max_llm_calls": DEFAULT_MAX_LLM_CALLS,
                 },
                 {
                     "text": "Summarize open tickets",
@@ -519,14 +586,14 @@ class TurnRequest(BaseModel):
         default=False, description="Prior turn was barge-in interrupted."
     )
     speak: bool = Field(default=True, description="Enable TTS audio on stream.")
-    max_turns: int | None = Field(
+    max_llm_calls: int | None = Field(
         default=None,
         ge=1,
-        le=MAX_TURNS_LIMIT,
+        le=MAX_LLM_CALLS_LIMIT,
         description=(
-            "Max agent/tool graph steps for this turn. "
-            "Omit/null → session default, else server DEFAULT_MAX_TURNS. "
-            f"Allowed 1-{MAX_TURNS_LIMIT} when set."
+            "Max LLM calls for this turn (ReAct). Internally recursion_limit = 2×. "
+            "Omit/null → session default, else server DEFAULT_MAX_LLM_CALLS. "
+            f"Allowed 1-{MAX_LLM_CALLS_LIMIT} when set."
         ),
     )
     hooks_enabled: bool | None = Field(
@@ -773,7 +840,7 @@ class CreateSessionRequest(BaseModel):
                         "post_draft": {"enabled": False, "canvas_id": ""},
                     },
                     "hooks_enabled": True,
-                    "max_turns": 0,
+                    "max_llm_calls": 0,
                 },
                 {
                     "system_prompt": (
@@ -811,7 +878,7 @@ class CreateSessionRequest(BaseModel):
                             "enabled": True,
                             "canvas_id": "canvas_precheck_v1",
                             "execution": "jit",
-                            "max_rounds": 1,
+                            "max_feedback_calls": 1,
                             "on_reject": "abort_turn",
                             "context": {
                                 "n_last_turns": 4,
@@ -822,7 +889,7 @@ class CreateSessionRequest(BaseModel):
                             "enabled": True,
                             "canvas_id": "canvas_revise_v2",
                             "execution": "workflow_run",
-                            "max_rounds": 2,
+                            "max_feedback_calls": 2,
                             "on_reject": "continue",
                             "context": {
                                 "n_last_turns": 6,
@@ -831,7 +898,7 @@ class CreateSessionRequest(BaseModel):
                         },
                     },
                     "hooks_enabled": True,
-                    "max_turns": 12,
+                    "max_llm_calls": 12,
                 },
             ]
         }
@@ -850,6 +917,16 @@ class CreateSessionRequest(BaseModel):
             "MCP registry `{name: http(s) URL}` for this session. "
             "Auth headers are **not** stored here — send sealed "
             "`mcp_credentials` and/or plain `mcp_headers` on each turn/resume."
+        ),
+    )
+    bound_mcp_tools: BoundMcpTools = Field(
+        default_factory=BoundMcpTools,
+        description=(
+            "MCP tools to expose as native LLM tools on every turn "
+            "(`tools=` / F2). Shape `{server: [tool,...]}`. Schemas are "
+            "fetched from the MCP server at turn start. HITL still applies; "
+            "bound names are allowed even if omitted from per-turn "
+            "`mcp_tools`. Meta-tools remain for the long tail."
         ),
     )
     session_id: str | None = Field(
@@ -969,14 +1046,14 @@ class CreateSessionRequest(BaseModel):
         ),
         examples=[True, False],
     )
-    max_turns: int = Field(
+    max_llm_calls: int = Field(
         default=0,
         ge=0,
-        le=MAX_TURNS_LIMIT,
+        le=MAX_LLM_CALLS_LIMIT,
         description=(
-            "Default ReAct max agent/tool steps for turns in this session. "
-            f"`0` = server `DEFAULT_MAX_TURNS`. Per-turn `max_turns` "
-            f"(1–{MAX_TURNS_LIMIT}) overrides when set."
+            "Default max LLM calls per turn for this session. "
+            f"`0` = server `DEFAULT_MAX_LLM_CALLS`. Per-turn `max_llm_calls` "
+            f"(1–{MAX_LLM_CALLS_LIMIT}) overrides when set."
         ),
         examples=[0, 12],
     )
@@ -1013,7 +1090,7 @@ class CreateSessionResponse(BaseModel):
                         "post_draft": {"enabled": False, "canvas_id": ""},
                     },
                     "hooks_enabled": True,
-                    "max_turns": 0,
+                    "max_llm_calls": 0,
                 }
             ]
         }
@@ -1025,6 +1102,10 @@ class CreateSessionResponse(BaseModel):
     )
     mcp_servers: McpServers = Field(
         description="Persisted MCP registry `{name: http(s) URL}`.",
+    )
+    bound_mcp_tools: BoundMcpTools = Field(
+        default_factory=BoundMcpTools,
+        description="Persisted MCP tools bound as native LLM tools.",
     )
     max_messages: int = Field(
         default=DEFAULT_MAX_MESSAGES,
@@ -1072,9 +1153,9 @@ class CreateSessionResponse(BaseModel):
         default=True,
         description="Persisted default for turn hooks / pre_turn bridge gating.",
     )
-    max_turns: int = Field(
+    max_llm_calls: int = Field(
         default=0,
-        description="Persisted default ReAct step budget (`0` = server default).",
+        description="Persisted default max LLM calls per turn (`0` = server default).",
     )
 
 class DeleteSessionResponse(BaseModel):
@@ -1393,7 +1474,7 @@ def turn(
             mcp_headers=mcp_headers,
             interrupted=req.interrupted,
             speak=req.speak,
-            max_turns=req.max_turns,
+            max_llm_calls=req.max_llm_calls,
             bridges=(req.bridges.model_dump() if req.bridges is not None else None),
             hooks_enabled=req.hooks_enabled,
             llm=req.llm,
@@ -1525,7 +1606,7 @@ def turn_stream(
                     mcp_headers=mcp_headers,
                     interrupted=req.interrupted,
                     speak=req.speak,
-                    max_turns=req.max_turns,
+                    max_llm_calls=req.max_llm_calls,
                     bridges=(req.bridges.model_dump() if req.bridges is not None else None),
                     hooks_enabled=req.hooks_enabled,
                     llm=req.llm,
@@ -1636,6 +1717,7 @@ def create_session(req: CreateSessionRequest):
             session_id=sid,
             system_prompt=req.system_prompt,
             mcp_servers=req.mcp_servers.root,
+            bound_mcp_tools=req.bound_mcp_tools.root,
             max_messages=req.max_messages,
             memory_enabled=req.memory_enabled,
             ltm_enabled=req.ltm_enabled,
@@ -1647,7 +1729,7 @@ def create_session(req: CreateSessionRequest):
             mid_turn_checkpoint_min_interval_s=req.mid_turn_checkpoint_min_interval_s,
             bridges=req.bridges.model_dump(),
             hooks_enabled=req.hooks_enabled,
-            max_turns=req.max_turns,
+            max_llm_calls=req.max_llm_calls,
             overwrite=bool(req.overwrite),
         )
     except SessionExistsError:
@@ -1661,6 +1743,7 @@ def create_session(req: CreateSessionRequest):
     return CreateSessionResponse(
         session_id=cfg.session_id,
         mcp_servers=McpServers(cfg.mcp_servers),
+        bound_mcp_tools=BoundMcpTools(cfg.bound_mcp_tools or {}),
         max_messages=cfg.max_messages,
         memory_enabled=cfg.memory_enabled,
         ltm_enabled=cfg.ltm_enabled,
@@ -1674,7 +1757,7 @@ def create_session(req: CreateSessionRequest):
         ),
         bridges=BridgesConfigIn(**cfg.bridges.to_dict()),
         hooks_enabled=bool(cfg.hooks_enabled),
-        max_turns=int(cfg.max_turns or 0),
+        max_llm_calls=int(cfg.max_llm_calls or 0),
     )
 
 
@@ -1694,6 +1777,7 @@ def get_session(session_id: str):
     return CreateSessionResponse(
         session_id=cfg.session_id,
         mcp_servers=McpServers(cfg.mcp_servers),
+        bound_mcp_tools=BoundMcpTools(cfg.bound_mcp_tools or {}),
         max_messages=cfg.max_messages,
         memory_enabled=cfg.memory_enabled,
         ltm_enabled=cfg.ltm_enabled,
@@ -1707,7 +1791,7 @@ def get_session(session_id: str):
         ),
         bridges=BridgesConfigIn(**cfg.bridges.to_dict()),
         hooks_enabled=bool(cfg.hooks_enabled),
-        max_turns=int(cfg.max_turns or 0),
+        max_llm_calls=int(cfg.max_llm_calls or 0),
     )
 
 

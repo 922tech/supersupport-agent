@@ -301,6 +301,7 @@ def _turn_scope_from_userdata(ud: dict[str, Any]):
         user_id=str(ud.get("user_id") or ""),
         approval_mode=str(ud.get("approval_mode") or "") or None,
         mcp_tools=ud.get("mcp_tools"),
+        bound_mcp_tools=ud.get("bound_mcp_tools"),
         mcp_headers=dict(ud.get("mcp_headers") or {}),
         mcp_servers=dict(ud.get("mcp_servers") or {}),
     )

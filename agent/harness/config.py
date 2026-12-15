@@ -26,10 +26,24 @@ DEFAULT_MAX_MESSAGES = min(
     _env_int("DEFAULT_MAX_MESSAGES", MAX_VISIBLE_MESSAGES),
     MAX_MESSAGES_LIMIT,
 )
-MAX_TURNS_LIMIT = _env_int("MAX_TURNS_LIMIT", 50)
-DEFAULT_MAX_TURNS = min(
-    _env_int("DEFAULT_MAX_TURNS", 25),
-    MAX_TURNS_LIMIT,
+
+
+def _env_int_aliased(primary: str, legacy: str, default: int) -> int:
+    """Read primary env, then legacy name, then default."""
+    import os
+
+    raw = os.getenv(primary)
+    if raw is None or str(raw).strip() == "":
+        raw = os.getenv(legacy)
+    if raw is None or str(raw).strip() == "":
+        return int(default)
+    return int(str(raw).strip())
+
+
+MAX_LLM_CALLS_LIMIT = _env_int_aliased("MAX_LLM_CALLS_LIMIT", "MAX_TURNS_LIMIT", 50)
+DEFAULT_MAX_LLM_CALLS = min(
+    _env_int_aliased("DEFAULT_MAX_LLM_CALLS", "DEFAULT_MAX_TURNS", 25),
+    MAX_LLM_CALLS_LIMIT,
 )
 LEDGER_MAX_ENTRIES = _env_int("LEDGER_MAX_ENTRIES", 50)
 LEDGER_MAX_VALUE_CHARS = _env_int("LEDGER_MAX_VALUE_CHARS", 200)
@@ -71,8 +85,8 @@ class Settings:
     ledger_max_note_chars: int = 200
     max_visible_messages: int = 100
     default_max_messages: int = 100
-    max_turns_limit: int = 50
-    default_max_turns: int = 25
+    max_llm_calls_limit: int = 50
+    default_max_llm_calls: int = 25
     # context budgets (approx tokens ~ chars/4)
     resume_claim_ttl_seconds: int = 300
     budget_system: int = 800
@@ -184,8 +198,8 @@ class Settings:
             ledger_max_note_chars=LEDGER_MAX_NOTE_CHARS,
             max_visible_messages=MAX_VISIBLE_MESSAGES,
             default_max_messages=DEFAULT_MAX_MESSAGES,
-            max_turns_limit=MAX_TURNS_LIMIT,
-            default_max_turns=DEFAULT_MAX_TURNS,
+            max_llm_calls_limit=MAX_LLM_CALLS_LIMIT,
+            default_max_llm_calls=DEFAULT_MAX_LLM_CALLS,
             resume_claim_ttl_seconds=max(
                 1, int(os.getenv("RESUME_CLAIM_TTL_SECONDS", "300"))
             ),

@@ -74,9 +74,10 @@ class FakeSupportAgentGraph:
         user_text: str,
         *,
         user_id: str = "",
-        max_turns: int | None = None,
+        max_llm_calls: int | None = None,
+        obs_config: dict | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        _ = max_turns
+        _ = max_llm_calls, obs_config
         self.run_calls += 1
         if self.mode == "pause" and self._pending is not None:
             pending = self._pending

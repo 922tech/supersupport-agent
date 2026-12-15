@@ -513,7 +513,7 @@ CORE_TOOLS = [
     files_list,
     read_file_text,
     files_delete,
-    list_pages,
+    # list_pages,
     # retrieve_kb,
     search_session,
     list_mcp_tools,

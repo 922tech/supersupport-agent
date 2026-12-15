@@ -28,6 +28,9 @@ Session ledger (precision facts for THIS task — not USER/AGENT.md):
 Accuracy:
 - Only say you did or can do something if a tool result confirms it. If no tool covers the request, say so plainly.
 
+Turn budget:
+- A [Turn budget] system note may appear on each LLM call with the call index and how many remain. Prefer a usable answer before the budget runs out; do not burn remaining calls without progress toward an answer.
+
 Earlier context:
 - Use search_session only when history is large and you need a detail outside the current window or a tool output shown only as a ref. Query by text or ref=<turn_id>.
 
@@ -170,6 +173,55 @@ Tool results remain authoritative; reload artifact bodies via search_session ref
 
 # Back-compat alias used by older imports/tests during transition.
 COMPRESS_MIDDLE_PROMPT = COMPRESS_PREAMBLE
+
+
+TURN_BUDGET_NOTE = """[Turn budget] LLM call {current} of {max_llm} ({remaining} left after this).
+If you can answer usefully now, answer; do not burn remaining calls without a usable reply."""
+
+TURN_BUDGET_NOTE_LOW = """[Turn budget] LLM call {current} of {max_llm} ({remaining} left after this).
+Only one LLM call remains after this. If you still need a tool, call it now; otherwise answer. Do not start a multi-step tool chain."""
+
+TURN_BUDGET_NOTE_LAST = """[Turn budget] FINAL LLM call {current} of {max_llm} (0 left after this).
+Tools are disabled for this call. Answer the user now with what you already have. Do not call tools."""
+
+
+def turn_budget_parts(*, current: int, max_llm_calls: int) -> tuple[str | None, bool]:
+    """Return (system_note, allow_tools) for this LLM call.
+
+    ``max_llm_calls`` is the configured LLM-call budget. LangGraph
+    ``recursion_limit`` is set to ``2 * max_llm_calls`` elsewhere (agent + tools
+    nodes). On the final LLM call tools are disabled so a tool_call cannot hit
+    GraphRecursionError with no answer.
+    """
+    try:
+        cap = int(max_llm_calls)
+        cur = int(current)
+    except (TypeError, ValueError):
+        return None, True
+    if cap < 1 or cur < 1:
+        return None, True
+    max_llm = max(1, cap)
+    remaining = max(0, max_llm - cur)
+    allow_tools = remaining > 0
+    if remaining == 0:
+        note = TURN_BUDGET_NOTE_LAST.format(
+            current=cur, max_llm=max_llm, remaining=remaining
+        )
+    elif remaining == 1:
+        note = TURN_BUDGET_NOTE_LOW.format(
+            current=cur, max_llm=max_llm, remaining=remaining
+        )
+    else:
+        note = TURN_BUDGET_NOTE.format(
+            current=cur, max_llm=max_llm, remaining=remaining
+        )
+    return note, allow_tools
+
+
+def format_turn_budget_note(*, current: int, max_llm_calls: int) -> str | None:
+    """Build the call-local turn-budget system note, or None if uncapped/invalid."""
+    note, _allow = turn_budget_parts(current=current, max_llm_calls=max_llm_calls)
+    return note
 
 JUDGE_PROMPT = """You are the quality judge for SuperSupport, a concise voice agent for ClientServe.ai.
 

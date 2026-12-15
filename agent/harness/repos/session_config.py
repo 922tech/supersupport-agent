@@ -32,6 +32,7 @@ class SessionConfigRepository(ABC):
         session_id: str,
         system_prompt: str,
         mcp_servers: dict[str, str] | None = None,
+        bound_mcp_tools: dict[str, list[str]] | None = None,
         max_messages: int = MAX_VISIBLE_MESSAGES,
         memory_enabled: bool = True,
         ltm_enabled: bool = True,
@@ -43,7 +44,7 @@ class SessionConfigRepository(ABC):
         mid_turn_checkpoint_min_interval_s: float = 60.0,
         bridges=None,
         hooks_enabled: bool = True,
-        max_turns: int = 0,
+        max_llm_calls: int = 0,
         overwrite: bool = False,
     ) -> SessionConfig: ...
 
@@ -87,6 +88,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
                     index=self.index,
                     body={
                         "properties": {
+                            "bound_mcp_tools": {"type": "object", "enabled": True},
                             "max_messages": {"type": "integer"},
                             "memory_enabled": {"type": "boolean"},
                             "ltm_enabled": {"type": "boolean"},
@@ -114,6 +116,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
                     "session_id": {"type": "keyword"},
                     "system_prompt": {"type": "text"},
                     "mcp_servers": {"type": "object", "enabled": True},
+                    "bound_mcp_tools": {"type": "object", "enabled": True},
                     "max_messages": {"type": "integer"},
                     "memory_enabled": {"type": "boolean"},
                     "ltm_enabled": {"type": "boolean"},
@@ -168,6 +171,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
         session_id: str,
         system_prompt: str,
         mcp_servers: dict[str, str] | None = None,
+        bound_mcp_tools: dict[str, list[str]] | None = None,
         max_messages: int = MAX_VISIBLE_MESSAGES,
         memory_enabled: bool = True,
         ltm_enabled: bool = True,
@@ -179,7 +183,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
         mid_turn_checkpoint_min_interval_s: float = 60.0,
         bridges=None,
         hooks_enabled: bool = True,
-        max_turns: int = 0,
+        max_llm_calls: int = 0,
         overwrite: bool = False,
     ) -> SessionConfig:
         from harness.compress_templates import (
@@ -242,12 +246,20 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
 
         _bridges = BridgesConfig.from_mapping(bridges)
         try:
-            _max_turns = int(max_turns or 0)
+            _max_llm_calls = int(max_llm_calls or 0)
         except (TypeError, ValueError) as exc:
-            raise ValueError("max_turns must be an integer") from exc
-        if _max_turns < 0:
-            raise ValueError("max_turns must be >= 0")
+            raise ValueError("max_llm_calls must be an integer") from exc
+        if _max_llm_calls < 0:
+            raise ValueError("max_llm_calls must be >= 0")
         _hooks_enabled = bool(hooks_enabled)
+        from harness.turn_scope import (
+            bound_mcp_tools_as_jsonable,
+            normalize_bound_mcp_tools,
+        )
+
+        _bound = bound_mcp_tools_as_jsonable(
+            normalize_bound_mcp_tools(bound_mcp_tools)
+        )
         existing = self._latest_source(sid)
         if existing is not None and not overwrite:
             raise SessionExistsError(f"session already exists: {sid}")
@@ -256,6 +268,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
             session_id=sid,
             system_prompt=prompt,
             mcp_servers=normalize_mcp_servers(mcp_servers),
+            bound_mcp_tools=_bound,
             max_messages=max_msg,
             memory_enabled=bool(memory_enabled),
             ltm_enabled=bool(ltm_enabled),
@@ -267,7 +280,7 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
             mid_turn_checkpoint_min_interval_s=min_interval,
             bridges=_bridges,
             hooks_enabled=_hooks_enabled,
-            max_turns=_max_turns,
+            max_llm_calls=_max_llm_calls,
         )
         config_id = str(uuid.uuid4())
         doc = {
@@ -277,12 +290,13 @@ class OpenSearchSessionConfigRepository(SessionConfigRepository):
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
         self.ensure_ready()
-        # wait_for so create → get in the same request sees the doc
+        # refresh=true so create → get in the same request sees the doc
+        # (wait_for blocks until the next OS refresh cycle and can feel long)
         self._client.index(
             index=self.index,
             id=config_id,
             body=doc,
-            params={"refresh": "wait_for"},
+            params={"refresh": "true"},
         )
         logger.info(
             "session config append session=%s revision=%s id=%s",

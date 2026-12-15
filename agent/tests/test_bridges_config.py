@@ -36,7 +36,7 @@ def test_session_bridges_roundtrip():
         post_draft=BridgeBinding(
             enabled=True,
             canvas_id="rubric-gate",
-            max_rounds=3,
+            max_feedback_calls=3,
             context={"n_last_turns": 4, "include": ["user", "assistant"]},
         )
     )
@@ -44,7 +44,7 @@ def test_session_bridges_roundtrip():
     got = SessionConfig.from_dict(cfg.to_dict())
     assert got.bridges.post_draft.is_active() is True
     assert got.bridges.post_draft.canvas_id == "rubric-gate"
-    assert got.bridges.post_draft.max_rounds == 3
+    assert got.bridges.post_draft.max_feedback_calls == 3
     assert got.bridges.pre_turn.is_active() is False
 
 
@@ -56,14 +56,14 @@ def test_enabled_without_canvas_id_not_active():
 def test_resolve_profile_session_turn_replace():
     profile = {
         "pre_turn": {"enabled": True, "canvas_id": "prep", "on_reject": "continue"},
-        "post_draft": {"enabled": True, "canvas_id": "gate", "max_rounds": 2},
+        "post_draft": {"enabled": True, "canvas_id": "gate", "max_feedback_calls": 2},
     }
-    session = {"post_draft": {"max_rounds": 5, "canvas_id": "gate-b"}}
+    session = {"post_draft": {"max_feedback_calls": 5, "canvas_id": "gate-b"}}
     turn = {"post_draft": {"context": {"n_last_turns": 2, "include": ["user"]}}}
     eff = resolve_bridges(profile, session, turn)
     assert eff.pre_turn.canvas_id == "prep"
     assert eff.post_draft.canvas_id == "gate-b"
-    assert eff.post_draft.max_rounds == 5
+    assert eff.post_draft.max_feedback_calls == 5
     assert eff.post_draft.context.n_last_turns == 2
     assert eff.post_draft.context.include == ("user",)
 
@@ -145,7 +145,7 @@ def test_api_create_session_with_bridges(monkeypatch):
                 "post_draft": {
                     "enabled": True,
                     "canvas_id": "rubric-gate",
-                    "max_rounds": 3,
+                    "max_feedback_calls": 3,
                 }
             },
         },
@@ -154,4 +154,13 @@ def test_api_create_session_with_bridges(monkeypatch):
     body = r.json()
     assert body["bridges"]["post_draft"]["enabled"] is True
     assert body["bridges"]["post_draft"]["canvas_id"] == "rubric-gate"
-    assert body["bridges"]["post_draft"]["max_rounds"] == 3
+    assert body["bridges"]["post_draft"]["max_feedback_calls"] == 3
+
+
+def test_bridge_binding_accepts_legacy_max_rounds():
+    from harness.bridge import BridgeBinding
+
+    got = BridgeBinding.model_validate(
+        {"enabled": True, "canvas_id": "c", "max_rounds": 4}
+    )
+    assert got.max_feedback_calls == 4

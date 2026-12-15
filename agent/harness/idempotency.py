@@ -74,7 +74,7 @@ def request_hash(
     mcp_tools: Any = None,
     bridges: Any = None,
     hooks_enabled: Any = None,
-    max_turns: Any = None,
+    max_llm_calls: Any = None,
     approval_mode: Any = None,
     locale: Any = None,
     interrupted: bool = False,
@@ -88,7 +88,7 @@ def request_hash(
         "mcp_tools": _stable(mcp_tools),
         "bridges": _stable(bridges),
         "hooks_enabled": hooks_enabled,
-        "max_turns": max_turns,
+        "max_llm_calls": max_llm_calls,
         "approval_mode": (
             str(approval_mode) if approval_mode is not None else None
         ),

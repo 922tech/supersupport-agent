@@ -213,5 +213,17 @@ def get_agent_bridge():
                 )
                 _agent_bridge = AzmAgentBridgeClient(client)
             else:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "AZM_AGENT_BASE_URL/AZM_AGENT_API_KEY unset — using StubAgentBridgeClient "
+                    "(hooks appear to run but never call the canvas)"
+                )
+                try:
+                    with open("/tmp/bridge_observe_spans.log", "a", encoding="utf-8") as fh:
+                        fh.write(
+                            "WARN StubAgentBridgeClient active — AZM env missing; canvas not called\n"
+                        )
+                except Exception:
+                    pass
                 _agent_bridge = StubAgentBridgeClient()
         return _agent_bridge

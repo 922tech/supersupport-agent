@@ -27,7 +27,7 @@ Feature: Agent bridge turn edge cases
     And the turn completes
 
   Scenario: Max rounds exhausted accepts last draft
-    Given post_draft max_rounds is 2
+    Given post_draft max_feedback_calls is 2
     And post_draft bridge agent "qa-gate" always rejects with feedback "again"
     When I stream a turn that produces a draft without tools
     Then bridge round count is 2

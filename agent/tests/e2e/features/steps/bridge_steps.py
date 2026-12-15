@@ -130,12 +130,12 @@ def step_bridge_final_after_events(context):
     context.bridge_output = out
 
 
-@when('I build a bridge input for phase "{phase}" round {round:d} of {max_rounds:d}')
-def step_build_input(context, phase: str, round: int, max_rounds: int):
+@when('I build a bridge input for phase "{phase}" round {round:d} of {max_feedback_calls:d}')
+def step_build_input(context, phase: str, round: int, max_feedback_calls: int):
     context.bridge_input = BridgeInput(
         phase=phase,
         round=round,
-        max_rounds=max_rounds,
+        max_feedback_calls=max_feedback_calls,
         session_id="s1",
         user_text="q",
         draft="d",

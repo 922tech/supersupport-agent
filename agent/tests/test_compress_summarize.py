@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
-from langchain_core.messages import SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 
 from harness.checkpoint_worker import CheckpointJob, CheckpointPersistWorker
 from harness.context import ContextManager, STUB_BODY_CHARS
@@ -868,8 +868,11 @@ def test_floor_order_prefix_stable(monkeypatch):
     i_f1 = next(i for i, t in enumerate(texts) if t.startswith("[USER.md]"))
     i_f4 = next(i for i, t in enumerate(texts) if t.startswith("[CONTEXT COMPACTION"))
     i_f6 = next(i for i, t in enumerate(texts) if "LTM-HIT" in t)
-    i_roof = len(msgs) - 1
-    assert i_f0 < i_f1 < i_f4 < i_f6 < i_roof
+    i_roof = next(
+        i for i, m in enumerate(msgs)
+        if isinstance(m, HumanMessage) and str(getattr(m, "content", "")) == "roof-question"
+    )
+    assert i_f0 < i_f1 < i_f4 < i_roof < i_f6
 
 
 def test_f4_bytes_stable_between_compressions(monkeypatch):

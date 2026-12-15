@@ -20,7 +20,8 @@ from harness.bridge import (
     resolve_bridges,
 )
 from harness.clients import get_agent_bridge
-from harness.config import DEFAULT_MAX_TURNS, MAX_VISIBLE_MESSAGES, get_settings
+from harness.observability import observe_bridge, observe_turn
+from harness.config import DEFAULT_MAX_LLM_CALLS, MAX_VISIBLE_MESSAGES, get_settings
 from harness.enums import ApprovalMode, CheckpointStatus
 from harness.turn_cancel import TurnCancelled, bind_turn_cancel
 from harness.graph import SupportAgentGraph
@@ -238,7 +239,34 @@ class TurnService:
         """Run pre_turn canvas once. Returns (patch, abort_reply_or_None)."""
         binding = scope.bridges.pre_turn
         if not (scope.hooks_enabled and binding.is_active()):
+            msg = (
+                "pre_turn bridge skip hooks_enabled=%s active=%s canvas_id=%r"
+                % (
+                    scope.hooks_enabled,
+                    binding.is_active(),
+                    getattr(binding, "canvas_id", ""),
+                )
+            )
+            logger.info(msg)
+            try:
+                with open("/tmp/bridge_observe_spans.log", "a", encoding="utf-8") as fh:
+                    fh.write(msg + "\n")
+            except Exception:
+                pass
             return patch, None
+        logger.info(
+            "pre_turn bridge start canvas_id=%s execution=%s",
+            binding.canvas_id,
+            binding.execution,
+        )
+        try:
+            with open("/tmp/bridge_observe_spans.log", "a", encoding="utf-8") as fh:
+                fh.write(
+                    "pre_turn bridge start canvas_id=%s execution=%s\n"
+                    % (binding.canvas_id, binding.execution)
+                )
+        except Exception:
+            pass
 
         self._prepare_bridge_context(
             scope.session_id, user_text, user_id=scope.user_id
@@ -257,7 +285,7 @@ class TurnService:
         )
         bridge_input = BridgeInput(
             round=1,
-            max_rounds=1,
+            max_feedback_calls=1,
             phase="pre_turn",
             session_id=scope.session_id,
             user_text=user_text,
@@ -287,13 +315,25 @@ class TurnService:
         )
         set_bridge_handle(handle)
         try:
-            out: BridgeOutput = get_agent_bridge().run(
-                binding.canvas_id,
-                bridge_input,
-                stream=True,
-                on_event=_on_event,
-                execution=binding.execution,
-            )
+            with observe_bridge(
+                phase="pre_turn",
+                agent_id=binding.canvas_id,
+                session_id=scope.session_id,
+                round=1,
+                execution=str(binding.execution),
+                inputs=bridge_input.to_inputs(),
+            ) as bridge_obs:
+                out: BridgeOutput = get_agent_bridge().run(
+                    binding.canvas_id,
+                    bridge_input,
+                    stream=True,
+                    on_event=_on_event,
+                    execution=binding.execution,
+                )
+                try:
+                    bridge_obs["set_output"](out.model_dump())
+                except Exception:  # noqa: BLE001
+                    logger.warning("pre_turn bridge set_output failed", exc_info=True)
         except Exception:  # noqa: BLE001
             logger.exception("pre_turn bridge failed; continuing")
             return patch, None
@@ -456,7 +496,7 @@ class TurnService:
         mcp_headers: dict[str, str] | None = None,
         interrupted: bool = False,
         speak: bool = True,
-        max_turns: int | None = None,
+        max_llm_calls: int | None = None,
         bridges: Any | None = None,
         hooks_enabled: bool | None = None,
         llm: Any | None = None,
@@ -495,7 +535,7 @@ class TurnService:
                 mcp_tools=mcp_tools,
                 bridges=bridges,
                 hooks_enabled=hooks_enabled,
-                max_turns=max_turns,
+                max_llm_calls=max_llm_calls,
                 approval_mode=approval_mode,
                 locale=locale,
                 interrupted=interrupted,
@@ -519,25 +559,28 @@ class TurnService:
             hooks_on = True if cfg is None else bool(cfg.hooks_enabled)
         else:
             hooks_on = bool(hooks_enabled)
-        if max_turns is not None:
-            turns_cap: int | None = int(max_turns)
-        elif cfg is not None and int(cfg.max_turns or 0) > 0:
-            turns_cap = int(cfg.max_turns)
+        if max_llm_calls is not None:
+            turns_cap: int | None = int(max_llm_calls)
+        elif cfg is not None and int(cfg.max_llm_calls or 0) > 0:
+            turns_cap = int(cfg.max_llm_calls)
         else:
-            turns_cap = int(DEFAULT_MAX_TURNS)
+            turns_cap = int(DEFAULT_MAX_LLM_CALLS)
         scope = make_turn_scope(
             session_id=sid,
             user_id=user_id or "",
             approval_mode=approval_mode,
             locale=locale,
             mcp_tools=mcp_tools,
+            bound_mcp_tools=(
+                None if cfg is None else getattr(cfg, "bound_mcp_tools", None)
+            ),
             mcp_headers=dict(mcp_headers or {}),
             mcp_servers=self._session.get_mcp_servers(sid),
             memory_enabled=True if cfg is None else bool(cfg.memory_enabled),
             ltm_enabled=True if cfg is None else bool(cfg.ltm_enabled),
             bridges=effective_bridges,
             hooks_enabled=hooks_on,
-            max_turns=turns_cap,
+            max_llm_calls=turns_cap,
             llm=llm,
             system_prompt=system_prompt,
         )
@@ -589,43 +632,147 @@ class TurnService:
                         "user+assistant messages); start a new session"
                     )
 
-                # Prep floors once when any bridge needs packed context.
-                if scope.bridges.any_active():
-                    self._prepare_bridge_context(
-                        sid, user_text, user_id=scope.user_id
-                    )
-
-                patch, abort_reply = self._run_pre_turn_bridge(
-                    scope=scope,
+                # Turn root span covers pre_turn + graph so bridge nests in Phoenix.
+                with observe_turn(
+                    session_id=sid,
                     user_text=user_text,
-                    patch=patch,
-                )
-                # Re-bind patch after pre_turn may have extended it.
-                reset_active_patch(patch_token)
-                patch_token = bind_active_patch(patch)
+                    user_id=scope.user_id,
+                    turn_config=scope.for_trace(),
+                ) as turn_obs:
+                    # Prep floors once when any bridge needs packed context.
+                    if scope.bridges.any_active():
+                        self._prepare_bridge_context(
+                            sid, user_text, user_id=scope.user_id
+                        )
 
-                if abort_reply is not None:
-                    # Opted-in bridge rows only flush if we commit; abort commits notice.
+                    patch, abort_reply = self._run_pre_turn_bridge(
+                        scope=scope,
+                        user_text=user_text,
+                        patch=patch,
+                    )
+                    # Re-bind patch after pre_turn may have extended it.
+                    reset_active_patch(patch_token)
+                    patch_token = bind_active_patch(patch)
+
+                    if abort_reply is not None:
+                        # Opted-in bridge rows only flush if we commit; abort commits notice.
+                        turn_id = self._session.commit_turn(
+                            sid,
+                            user_id=scope.user_id,
+                            user_text=user_text,
+                            assistant_text=abort_reply,
+                            messages=[],
+                            reply=abort_reply,
+                            turn_out={
+                                "reply": abort_reply,
+                                "messages": [],
+                                "mcp_tools": {
+                                    k: list(v) for k, v in scope.mcp_tools.items()
+                                },
+                                "mcp_auth": bool(scope.mcp_headers),
+                            },
+                            interrupted=interrupted,
+                            extra_history_rows=self._bridge_extra_history_rows(),
+                        )
+                        result = TurnResult(
+                            reply=abort_reply, session_id=sid, turn_id=turn_id or ""
+                        )
+                        if scope.hooks_enabled:
+                            run_after_turn(self._hooks, hook_args, result)
+                        result = _apply_usage(result)
+                        if idem_key:
+                            self._session.complete_turn_claim(
+                                sid,
+                                idem_key,
+                                request_hash=req_hash,
+                                response=self._turn_result_to_claim_response(result),
+                            )
+                        return result
+
+                    try:
+                        with bind_turn_cancel(sid):
+                            reply, turn_out = self._graph.run(
+                                sid,
+                                user_text,
+                                user_id=scope.user_id,
+                                max_llm_calls=scope.max_llm_calls,
+                                obs_config=turn_obs,
+                            )
+                    except TurnCancelled:
+                        stop_active_bridge()
+                        from harness.runtime import emit_token_clear
+
+                        emit_token_clear()
+                        turn_id = self._session.commit_turn(
+                            sid,
+                            user_id=scope.user_id,
+                            user_text=user_text,
+                            assistant_text="",
+                            tool_rows=[],
+                            reply="",
+                            turn_out=None,
+                            interrupted=True,
+                            extra_history_rows=self._bridge_extra_history_rows(),
+                        )
+                        result = TurnResult(
+                            reply="",
+                            session_id=sid,
+                            status=CheckpointStatus.CANCELLED,
+                            turn_id=turn_id or "",
+                        )
+                        if scope.hooks_enabled:
+                            run_after_turn(self._hooks, hook_args, result)
+                        result = _apply_usage(result)
+                        if idem_key:
+                            self._session.complete_turn_claim(
+                                sid,
+                                idem_key,
+                                request_hash=req_hash,
+                                response=self._turn_result_to_claim_response(result),
+                            )
+                        return result
+                    except Exception:
+                        stop_active_bridge()
+                        raise
+                    turn_out = {
+                        **turn_out,
+                        "mcp_tools": {k: list(v) for k, v in scope.mcp_tools.items()},
+                        "mcp_auth": bool(scope.mcp_headers),
+                    }
+                    paused = self._persist_awaiting(
+                        sid=sid,
+                        user_id=scope.user_id,
+                        user_text=user_text,
+                        turn_out=turn_out,
+                        approval_mode=scope.approval_mode,
+                        on_confirmation=on_confirmation,
+                    )
+                    if paused is not None:
+                        if scope.hooks_enabled:
+                            run_after_turn(self._hooks, hook_args, paused)
+                        paused = _apply_usage(paused)
+                        if idem_key:
+                            self._session.complete_turn_claim(
+                                sid,
+                                idem_key,
+                                request_hash=req_hash,
+                                response=self._turn_result_to_claim_response(paused),
+                            )
+                        return paused
+
                     turn_id = self._session.commit_turn(
                         sid,
                         user_id=scope.user_id,
                         user_text=user_text,
-                        assistant_text=abort_reply,
-                        messages=[],
-                        reply=abort_reply,
-                        turn_out={
-                            "reply": abort_reply,
-                            "messages": [],
-                            "mcp_tools": {
-                                k: list(v) for k, v in scope.mcp_tools.items()
-                            },
-                            "mcp_auth": bool(scope.mcp_headers),
-                        },
+                        assistant_text=reply or "",
+                        messages=turn_out.get("messages") or [],
+                        reply=reply or "",
+                        turn_out=turn_out,
                         interrupted=interrupted,
                         extra_history_rows=self._bridge_extra_history_rows(),
                     )
                     result = TurnResult(
-                        reply=abort_reply, session_id=sid, turn_id=turn_id or ""
+                        reply=reply or "", session_id=sid, turn_id=turn_id or ""
                     )
                     if scope.hooks_enabled:
                         run_after_turn(self._hooks, hook_args, result)
@@ -638,102 +785,6 @@ class TurnService:
                             response=self._turn_result_to_claim_response(result),
                         )
                     return result
-
-                try:
-                    with bind_turn_cancel(sid):
-                        reply, turn_out = self._graph.run(
-                            sid,
-                            user_text,
-                            user_id=scope.user_id,
-                            max_turns=scope.max_turns,
-                        )
-                except TurnCancelled:
-                    stop_active_bridge()
-                    from harness.runtime import emit_token_clear
-
-                    emit_token_clear()
-                    turn_id = self._session.commit_turn(
-                        sid,
-                        user_id=scope.user_id,
-                        user_text=user_text,
-                        assistant_text="",
-                        tool_rows=[],
-                        reply="",
-                        turn_out=None,
-                        interrupted=True,
-                        extra_history_rows=self._bridge_extra_history_rows(),
-                    )
-                    result = TurnResult(
-                        reply="",
-                        session_id=sid,
-                        status=CheckpointStatus.CANCELLED,
-                        turn_id=turn_id or "",
-                    )
-                    if scope.hooks_enabled:
-                        run_after_turn(self._hooks, hook_args, result)
-                    result = _apply_usage(result)
-                    if idem_key:
-                        self._session.complete_turn_claim(
-                            sid,
-                            idem_key,
-                            request_hash=req_hash,
-                            response=self._turn_result_to_claim_response(result),
-                        )
-                    return result
-                except Exception:
-                    stop_active_bridge()
-                    raise
-                turn_out = {
-                    **turn_out,
-                    "mcp_tools": {k: list(v) for k, v in scope.mcp_tools.items()},
-                    "mcp_auth": bool(scope.mcp_headers),
-                }
-                paused = self._persist_awaiting(
-                    sid=sid,
-                    user_id=scope.user_id,
-                    user_text=user_text,
-                    turn_out=turn_out,
-                    approval_mode=scope.approval_mode,
-                    on_confirmation=on_confirmation,
-                )
-                if paused is not None:
-                    if scope.hooks_enabled:
-                        run_after_turn(self._hooks, hook_args, paused)
-                    paused = _apply_usage(paused)
-                    if idem_key:
-                        self._session.complete_turn_claim(
-                            sid,
-                            idem_key,
-                            request_hash=req_hash,
-                            response=self._turn_result_to_claim_response(paused),
-                        )
-                    return paused
-
-                turn_id = self._session.commit_turn(
-                    sid,
-                    user_id=scope.user_id,
-                    user_text=user_text,
-                    assistant_text=reply or "",
-                    messages=turn_out.get("messages") or [],
-                    reply=reply or "",
-                    turn_out=turn_out,
-                    interrupted=interrupted,
-                    extra_history_rows=self._bridge_extra_history_rows(),
-                )
-                result = TurnResult(
-                    reply=reply or "", session_id=sid, turn_id=turn_id or ""
-                )
-                if scope.hooks_enabled:
-                    run_after_turn(self._hooks, hook_args, result)
-                result = _apply_usage(result)
-                if idem_key:
-                    self._session.complete_turn_claim(
-                        sid,
-                        idem_key,
-                        request_hash=req_hash,
-                        response=self._turn_result_to_claim_response(result),
-                    )
-                return result
         finally:
             stop_active_bridge()
             reset_active_patch(patch_token)
@@ -1041,15 +1092,18 @@ class TurnService:
             approval_mode=approval_mode,
             locale=str(base.get("locale") or "") or None,
             mcp_tools=base.get("mcp_tools"),
+            bound_mcp_tools=(
+                None if cfg is None else getattr(cfg, "bound_mcp_tools", None)
+            ),
             mcp_headers=dict(mcp_headers or {}),
             mcp_servers=self._session.get_mcp_servers(sid),
             memory_enabled=True if cfg is None else bool(cfg.memory_enabled),
             ltm_enabled=True if cfg is None else bool(cfg.ltm_enabled),
             bridges=None if cfg is None else cfg.bridges,
             hooks_enabled=True if cfg is None else bool(cfg.hooks_enabled),
-            max_turns=(
-                int(cfg.max_turns)
-                if cfg is not None and int(cfg.max_turns or 0) > 0
+            max_llm_calls=(
+                int(cfg.max_llm_calls)
+                if cfg is not None and int(cfg.max_llm_calls or 0) > 0
                 else None
             ),
             llm=llm,
@@ -1193,7 +1247,7 @@ def handle_turn(
     mcp_headers: dict[str, str] | None = None,
     interrupted: bool = False,
     speak: bool = True,
-    max_turns: int | None = None,
+    max_llm_calls: int | None = None,
     bridges: Any | None = None,
     hooks_enabled: bool | None = None,
     llm: Any | None = None,
@@ -1221,7 +1275,7 @@ def handle_turn(
         mcp_headers=mcp_headers,
         interrupted=interrupted,
         speak=speak,
-        max_turns=max_turns,
+        max_llm_calls=max_llm_calls,
         bridges=bridges,
         hooks_enabled=hooks_enabled,
         llm=llm,

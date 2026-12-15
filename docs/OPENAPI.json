@@ -9,6 +9,41 @@
         "title": "ApprovalMode",
         "type": "string"
       },
+      "BoundMcpTools": {
+        "anyOf": [
+          {
+            "additionalProperties": {
+              "items": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array",
+              "uniqueItems": true
+            },
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Per-turn MCP tools bound into the LLM tools= channel. Omit/null/{} = none; `{\"server\":[\"tool\",...]}` only (no \"all\").",
+        "examples": [
+          {
+            "ecommerce": [
+              "run_kql"
+            ]
+          },
+          {
+            "intro-calls": [
+              "book_slot",
+              "list_slots"
+            ]
+          },
+          {}
+        ],
+        "title": "BoundMcpTools"
+      },
       "BridgeBindingIn": {
         "description": "One external-reasoning binding (`pre_turn` or `post_draft`).\n\nInactive when `enabled` is false or `canvas_id` is empty — agent behavior\nis unchanged.",
         "examples": [
@@ -23,7 +58,7 @@
             },
             "enabled": true,
             "execution": "jit",
-            "max_rounds": 1,
+            "max_feedback_calls": 1,
             "on_reject": "abort_turn"
           },
           {
@@ -38,7 +73,7 @@
             },
             "enabled": false,
             "execution": "jit",
-            "max_rounds": 1,
+            "max_feedback_calls": 1,
             "on_reject": "continue"
           }
         ],
@@ -81,9 +116,9 @@
             "title": "Execution",
             "type": "string"
           },
-          "max_rounds": {
+          "max_feedback_calls": {
             "default": 1,
-            "description": "Max external reasoning rounds allowed for this binding in one invocation (bridge-side loop budget).",
+            "description": "Max bridge feedback calls (reject→revise) allowed for this binding in one turn.",
             "examples": [
               1,
               2
@@ -183,7 +218,7 @@
               },
               "enabled": true,
               "execution": "workflow_run",
-              "max_rounds": 2,
+              "max_feedback_calls": 2,
               "on_reject": "continue"
             },
             "pre_turn": {
@@ -197,7 +232,7 @@
               },
               "enabled": true,
               "execution": "jit",
-              "max_rounds": 1,
+              "max_feedback_calls": 1,
               "on_reject": "abort_turn"
             }
           },
@@ -241,7 +276,7 @@
               },
               "enabled": true,
               "execution": "workflow_run",
-              "max_rounds": 2,
+              "max_feedback_calls": 2,
               "on_reject": "continue"
             },
             "pre_turn": {
@@ -255,7 +290,7 @@
               },
               "enabled": true,
               "execution": "jit",
-              "max_rounds": 1,
+              "max_feedback_calls": 1,
               "on_reject": "abort_turn"
             }
           },
@@ -377,10 +412,11 @@
               "update": ""
             },
             "compress_prompt": "",
+            "context_window_budget": 0,
             "hooks_enabled": true,
             "ltm_enabled": true,
             "max_messages": 200,
-            "max_turns": 0,
+            "max_llm_calls": 0,
             "mcp_servers": {
               "intro-calls": "https://mcp.example/intro/mcp"
             },
@@ -405,7 +441,7 @@
                 },
                 "enabled": true,
                 "execution": "workflow_run",
-                "max_rounds": 2,
+                "max_feedback_calls": 2,
                 "on_reject": "continue"
               },
               "pre_turn": {
@@ -419,7 +455,7 @@
                 },
                 "enabled": true,
                 "execution": "jit",
-                "max_rounds": 1,
+                "max_feedback_calls": 1,
                 "on_reject": "abort_turn"
               }
             },
@@ -431,10 +467,11 @@
               "update": ""
             },
             "compress_prompt": "Prefer retention of booking ids and customer locale.",
+            "context_window_budget": 1500,
             "hooks_enabled": true,
             "ltm_enabled": false,
             "max_messages": 120,
-            "max_turns": 12,
+            "max_llm_calls": 12,
             "mcp_servers": {
               "crm": "https://mcp.example/crm/mcp",
               "intro-calls": "https://mcp.example/intro/mcp"
@@ -447,6 +484,10 @@
           }
         ],
         "properties": {
+          "bound_mcp_tools": {
+            "$ref": "#/components/schemas/BoundMcpTools",
+            "description": "MCP tools to expose as native LLM tools on every turn (`tools=` / F2). Shape `{server: [tool,...]}`. Schemas are fetched from the MCP server at turn start. HITL still applies; bound names are allowed even if omitted from per-turn `mcp_tools`. Meta-tools remain for the long tail."
+          },
           "bridges": {
             "$ref": "#/components/schemas/BridgesConfigIn-Input",
             "description": "Session defaults for external reasoning (agent-canvas) bindings: `pre_turn` and `post_draft`. Default is disabled — omitting or leaving bindings inactive keeps the agent identical to pre-bridge behavior. Turns may overlay the same shape via `TurnRequest.bridges`."
@@ -464,6 +505,17 @@
             ],
             "title": "Compress Prompt",
             "type": "string"
+          },
+          "context_window_budget": {
+            "default": 0,
+            "description": "Token budget for live middle turn-groups (newest-first packing). Overflowing older middle groups are folded into F4. `0` uses the server default `Settings.context_window_budget`.",
+            "examples": [
+              0,
+              1500
+            ],
+            "minimum": 0.0,
+            "title": "Context Window Budget",
+            "type": "integer"
           },
           "hooks_enabled": {
             "default": true,
@@ -497,9 +549,9 @@
             "title": "Max Messages",
             "type": "integer"
           },
-          "max_turns": {
+          "max_llm_calls": {
             "default": 0,
-            "description": "Default ReAct max agent/tool steps for turns in this session. `0` = server `DEFAULT_MAX_TURNS`. Per-turn `max_turns` (1–50) overrides when set.",
+            "description": "Default max LLM calls per turn for this session. `0` = server `DEFAULT_MAX_LLM_CALLS`. Per-turn `max_llm_calls` (1–50) overrides when set.",
             "examples": [
               0,
               12
@@ -549,7 +601,7 @@
           },
           "middle_n": {
             "default": 0,
-            "description": "Middle-window size (message count) that triggers history compression. `0` uses the server default `Settings.middle_n`.",
+            "description": "Deprecated. Ignored for folding; kept for client/OpenSearch compatibility. Prefer `context_window_budget`.",
             "examples": [
               0,
               24
@@ -557,6 +609,12 @@
             "minimum": 0.0,
             "title": "Middle N",
             "type": "integer"
+          },
+          "overwrite": {
+            "default": false,
+            "description": "When true, append a new session-config revision for an existing session_id (upsert). When false, existing sessions are left unchanged.",
+            "title": "Overwrite",
+            "type": "boolean"
           },
           "session_id": {
             "anyOf": [
@@ -567,7 +625,7 @@
                 "type": "null"
               }
             ],
-            "description": "Optional stable session id. If omitted, the server allocates a UUID. Re-POSTing an existing id upserts config for that session.",
+            "description": "Optional stable session id. If omitted, the server allocates a UUID. Re-POSTing an existing id returns the existing config unless overwrite=true (upsert).",
             "examples": [
               "sess_123"
             ],
@@ -610,10 +668,11 @@
               "update": ""
             },
             "compress_prompt": "",
+            "context_window_budget": 0,
             "hooks_enabled": true,
             "ltm_enabled": true,
             "max_messages": 200,
-            "max_turns": 0,
+            "max_llm_calls": 0,
             "mcp_servers": {
               "intro-calls": "https://mcp.example/intro/mcp"
             },
@@ -625,6 +684,10 @@
           }
         ],
         "properties": {
+          "bound_mcp_tools": {
+            "$ref": "#/components/schemas/BoundMcpTools",
+            "description": "Persisted MCP tools bound as native LLM tools."
+          },
           "bridges": {
             "$ref": "#/components/schemas/BridgesConfigIn-Output",
             "description": "Persisted external reasoning bindings for this session."
@@ -638,6 +701,12 @@
             "description": "Persisted compression policy splice (may be empty).",
             "title": "Compress Prompt",
             "type": "string"
+          },
+          "context_window_budget": {
+            "default": 0,
+            "description": "Persisted middle token budget (`0` = server default at runtime).",
+            "title": "Context Window Budget",
+            "type": "integer"
           },
           "hooks_enabled": {
             "default": true,
@@ -657,9 +726,9 @@
             "title": "Max Messages",
             "type": "integer"
           },
-          "max_turns": {
+          "max_llm_calls": {
             "default": 0,
-            "description": "Persisted default ReAct step budget (`0` = server default).",
+            "description": "Persisted default max LLM calls per turn (`0` = server default).",
             "title": "Max Turns",
             "type": "integer"
           },
@@ -687,7 +756,7 @@
           },
           "middle_n": {
             "default": 0,
-            "description": "Persisted middle-window size (`0` = server default at runtime).",
+            "description": "Deprecated persisted field; ignored for folding.",
             "title": "Middle N",
             "type": "integer"
           },
@@ -1389,6 +1458,12 @@
             "model": "gpt-4.1-mini",
             "secret": "sk-proj-ephemeral",
             "top_p": 0.9
+          },
+          {
+            "base_url": "https://openrouter.ai/api/v1",
+            "enable_thinking": false,
+            "model": "qwen/qwen3-32b",
+            "secret": "sk-or-ephemeral"
           }
         ],
         "properties": {
@@ -1400,6 +1475,22 @@
             ],
             "title": "Base Url",
             "type": "string"
+          },
+          "enable_thinking": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When set, merges into extra_body as `chat_template_kwargs.enable_thinking` (Qwen/vLLM-style thinking switch). Explicit value wins over a conflicting key already in extra_body.",
+            "examples": [
+              false,
+              true
+            ],
+            "title": "Enable Thinking"
           },
           "extra_body": {
             "anyOf": [
@@ -1545,7 +1636,7 @@
         "examples": [
           {
             "approval_mode": "confirm",
-            "max_turns": 25,
+            "max_llm_calls": 25,
             "mcp_credentials": "<base64-sealed-headers-json>",
             "mcp_key_alias": "voice-1",
             "mcp_tools": {
@@ -1660,23 +1751,6 @@
             "description": "When false, skip before/after turn hooks and pre_turn bridge for this turn. Omit/null → session default (usually true).",
             "title": "Hooks Enabled"
           },
-          "idempotency_key": {
-            "anyOf": [
-              {
-                "maxLength": 256,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Optional opaque idempotency key for this turn (also accepted via `Idempotency-Key` header; header wins if both set). Retries with the same session_id + key replay the first result; conflicting body → 409.",
-            "examples": [
-              "wf_123:task_456",
-              "7c9e6679-7425-40de-944b-e07fc1f90ae7"
-            ],
-            "title": "Idempotency Key"
-          },
           "interrupted": {
             "default": false,
             "description": "Prior turn was barge-in interrupted.",
@@ -1706,7 +1780,7 @@
             "description": "BCP-47 locale hint.",
             "title": "Locale"
           },
-          "max_turns": {
+          "max_llm_calls": {
             "anyOf": [
               {
                 "maximum": 50.0,
@@ -1717,7 +1791,7 @@
                 "type": "null"
               }
             ],
-            "description": "Max agent/tool graph steps for this turn. Omit/null → session default, else server DEFAULT_MAX_TURNS. Allowed 1-50 when set.",
+            "description": "Max LLM calls for this turn (ReAct; recursion_limit = 2×). Omit/null → session default, else server DEFAULT_MAX_LLM_CALLS. Allowed 1-50 when set.",
             "title": "Max Turns"
           },
           "mcp_credentials": {
@@ -1781,6 +1855,21 @@
             "title": "Speak",
             "type": "boolean"
           },
+          "system_prompt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional caller persona / product system prompt for this turn. Emitted as the second SystemMessage after the harness guardrails (from HARNESS_SYSTEM_PROMPT / built-in default). Omit → session system_prompt when set.",
+            "examples": [
+              "You are SuperSupport for Acme. Be concise."
+            ],
+            "title": "System Prompt"
+          },
           "text": {
             "description": "User utterance for this turn.",
             "title": "Text",
@@ -1806,6 +1895,24 @@
         "type": "object"
       },
       "TurnResponse": {
+        "description": "Non-stream turn result (same finish metadata as NDJSON `final`).",
+        "examples": [
+          {
+            "confirmation_id": "",
+            "context_budget": 8900,
+            "context_used": 4450,
+            "cost": 0.0042,
+            "cost_breakdown": [],
+            "fill": 0.5,
+            "input_tokens": 1840,
+            "output_tokens": 96,
+            "reply": "Your booking is confirmed for Friday at 3pm.",
+            "session_id": "sess_123",
+            "status": "complete",
+            "total_tokens": 1936,
+            "turn_id": "6f2c1a8e-3b9d-4e1f-9a20-112233445566"
+          }
+        ],
         "properties": {
           "confirmation_id": {
             "default": "",
@@ -1822,6 +1929,20 @@
             "default": 0,
             "title": "Context Used",
             "type": "integer"
+          },
+          "cost": {
+            "default": 0.0,
+            "description": "Sum of LLM gateway `cost` values observed for this turn (when provided).",
+            "title": "Cost",
+            "type": "number"
+          },
+          "cost_breakdown": {
+            "description": "Optional provider-specific per-call usage blobs when the gateway sent cost metadata. Shape varies by provider; treat as opaque.",
+            "items": {
+              "type": "object"
+            },
+            "title": "Cost Breakdown",
+            "type": "array"
           },
           "fill": {
             "default": 0.0,
@@ -1868,6 +1989,12 @@
             "default": 0,
             "title": "Total Tokens",
             "type": "integer"
+          },
+          "turn_id": {
+            "default": "",
+            "description": "History id of the assistant message persisted at response finish.",
+            "title": "Turn Id",
+            "type": "string"
           }
         },
         "required": [
@@ -2033,7 +2160,7 @@
     }
   },
   "info": {
-    "description": "HTTP harness for text turns, HITL resume, session bootstrap, and tools.\n\n**Session bootstrap (`POST /v1/sessions`)**\n- `system_prompt` — F0 system prompt for the whole session\n- `mcp_servers` — `{name: http(s) URL}` registry (credentials are per-turn, never here)\n- Cap / memory: `max_messages`, `memory_enabled`, `ltm_enabled`, `max_turns`\n- History compression: `compress_prompt` + `compress` (`preamble` / `fresh` / `update` / `sections` / `handoff`)\n- Mid-turn checkpoints: `mid_turn_checkpoint_every_n`, `mid_turn_checkpoint_min_interval_s`\n- External reasoning: `bridges` (`pre_turn` / `post_draft`) + default `hooks_enabled`\n\n**MCP (per turn / resume)**\n- Auth: sealed `mcp_credentials` (X25519 + `mcp_key_alias`) and/or plain `mcp_headers`; never stored\n- Allowlist: `mcp_tools` (`\"all\"` | `{server: \"all\"|[tools]}`)\n\n**Attachments (per turn)**\n- `attachments[]` — OpenAI-style chat attachments on the turn (`type`, `name`, `mime`, optional `url` / `key` / `id` / `size`)\n- Ephemeral: harness keeps stub + URL only in history/context; **never** stores or fetches binary\n- Not session-scoped; harness never persists file bytes\n\n**Idempotency**\n- Session: client-chosen `session_id` — retry with same id returns existing config\n- Turn: optional `Idempotency-Key` header or `idempotency_key` body field; same key replays the first result (claims in resume-claim index)\n\n**LLM (per turn)**\n- Optional `llm` override: OpenAI-compatible `model`, `base_url`, `secret`, plus\n  optional `timeout` / `temperature` / `top_p` / `max_tokens` / penalties / `extra_body`\n- Secret is ephemeral (not written to session, history, or checkpoint)\n",
+    "description": "HTTP harness for text turns, HITL resume, session bootstrap, and tools.\n\n**Session bootstrap (`POST /v1/sessions`)**\n- `system_prompt` — F0 system prompt for the whole session\n- `mcp_servers` — `{name: http(s) URL}` registry (credentials are per-turn, never here)\n- `bound_mcp_tools` — `{server: [tools]}` MCP tools bound as native LLM tools (`tools=` / F2)\n- Cap / memory: `max_messages`, `memory_enabled`, `ltm_enabled`, `max_llm_calls`\n- History compression: `compress_prompt` + `compress` (`preamble` / `fresh` / `update` / `sections` / `handoff`)\n- Mid-turn checkpoints: `mid_turn_checkpoint_every_n`, `mid_turn_checkpoint_min_interval_s`\n- External reasoning: `bridges` (`pre_turn` / `post_draft`) + default `hooks_enabled`\n\n**MCP (per turn / resume)**\n- Auth: sealed `mcp_credentials` (X25519 + `mcp_key_alias`) and/or plain `mcp_headers`; never stored\n- Allowlist: `mcp_tools` (`\"all\"` | `{server: \"all\"|[tools]}`)\n\n**Attachments (per turn)**\n- `attachments[]` — OpenAI-style chat attachments on the turn (`type`, `name`, `mime`, optional `url` / `key` / `id` / `size`)\n- Ephemeral: harness keeps stub + URL only in history/context; **never** stores or fetches binary\n- Not session-scoped; harness never persists file bytes\n\n**Idempotency**\n- Session: client-chosen `session_id` — retry with same id returns existing config\n- Turn: optional `Idempotency-Key` header; same key replays the first result (claims in resume-claim index)\n\n**LLM (per turn)**\n- Optional `llm` override: OpenAI-compatible `model`, `base_url`, `secret`, plus\n  optional `timeout` / `temperature` / `top_p` / `max_tokens` / penalties / `extra_body` / `enable_thinking`\n- Secret is ephemeral (not written to session, history, or checkpoint)\n",
     "title": "SuperSupport Harness API",
     "version": "1.0.0"
   },
@@ -2572,6 +2699,50 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/turn/stop": {
+      "post": {
+        "description": "Cooperatively cancel the active ReAct turn for this session (if any).\n\nSets a process-local stop flag checked between LLM chunks and agent/tool\nsteps. The streaming turn ends with a `cancelled` event (not `final`).\nReturns `stopped=false` when no in-flight turn is registered in this process.",
+        "operationId": "stop_turn",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Stop Turn",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stop an in-flight text turn",
+        "tags": [
+          "turn"
+        ]
+      }
+    },
     "/v1/tools": {
       "get": {
         "operationId": "list_tools",
@@ -2693,7 +2864,7 @@
     },
     "/v1/turn/resume": {
       "post": {
-        "description": "Approve or reject a paused MCP confirmation; NDJSON like /v1/turn/stream.",
+        "description": "Approve or reject a paused MCP confirmation; NDJSON like `/v1/turn/stream`.\n\nSample finish line after approve (same shape as turn stream `final`):\n\n```json\n{\"type\":\"final\",\"reply\":\"Booked.\",\"session_id\":\"sess_123\",\"turn_id\":\"6f2c1a8e-3b9d-4e1f-9a20-112233445566\",\"input_tokens\":220,\"output_tokens\":12,\"total_tokens\":232,\"context_used\":4100,\"context_budget\":8900,\"fill\":0.4607,\"cost\":0.0008}\n```\n\n`cost_breakdown` is provider-specific and omitted from samples.",
         "operationId": "turn_resume",
         "requestBody": {
           "content": {
@@ -2733,7 +2904,7 @@
     },
     "/v1/turn/stream": {
       "post": {
-        "description": "NDJSON: status/token + live TTS audio chunks, then final reply.",
+        "description": "NDJSON stream of turn events (`application/x-ndjson`), one JSON object per line.\n\n    Sample events (illustrative; fields may be omitted when zero/absent):\n\n    ```json\n    {\"type\":\"status\",\"text\":\"Looking up availability…\"}\n    {\"type\":\"token_clear\"}\n    {\"type\":\"token\",\"text\":\"Your booking \"}\n    {\"type\":\"token\",\"text\":\"is confirmed.\"}\n    {\"type\":\"usage\",\"input_tokens\":1840,\"output_tokens\":96,\"total_tokens\":1936,\"context_used\":4450,\"context_budget\":8900,\"fill\":0.5,\"cost\":0.0042}\n    {\"type\":\"audio.start\",\"format\":\"pcm16\",\"sampleRate\":24000}\n    {\"type\":\"audio\",\"data\":\"<base64-pcm16>\"}\n    {\"type\":\"audio.end\"}\n    {\"type\":\"checkpoint\",\"checkpoint_id\":\"ckpt_01\",\"session_id\":\"sess_123\",\"status\":\"running\",\"tool_rounds\":3}\n    {\"type\":\"confirmation_required\",\"confirmation_id\":\"cnf_abc\",\"server\":\"intro-calls\",\"tool_name\":\"book_slot\",\"arguments\":{\"when\":\"friday\"}}\n    {\"type\":\"paused\",\"session_id\":\"sess_123\",\"confirmation_id\":\"cnf_abc\",\"pending\":{\"confirmation_id\":\"cnf_abc\",\"tool_name\":\"book_slot\"}}\n    {\"type\":\"final\",\"reply\":\"Your booking is confirmed for Friday at 3pm.\",\"session_id\":\"sess_123\",\"turn_id\":\"6f2c1a8e-3b9d-4e1f-9a20-112233445566\",\"input_tokens\":1840,\"output_tokens\":96,\"total_tokens\":1936,\"context_used\":4450,\"context_budget\":8900,\"fill\":0.5,\"cost\":0.0042}\n    {\"type\":\"error\",\"message\":\"session history full\"}\n    {\"type\":\"cancelled\",\"session_id\":\"sess_123\",\"reply\":\"\",\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120,\"context_used\":2000,\"context_budget\":8900,\"fill\":0.22,\"cost\":0.0}\n    ```\n\n    Notes:\n    - `usage` events are cumulative during the turn; `final` repeats finish metadata.\n    - `turn_id` is the assistant history id, available only on `final` after sync persist.\n    - `cost` is best-effort from the LLM gateway when present. `cost_breakdown` is\n      provider-specific and omitted from these samples.\n    - Audio events appear only when `speak=true`.\n    - HITL pause uses `confirmation_required` then `paused` (no `final` until resume).\n- `cancelled` is emitted when `POST /v1/sessions/{session_id}/turn/stop` stops an in-flight turn.",
         "operationId": "turn_stream",
         "parameters": [
           {
