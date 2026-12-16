@@ -20,3 +20,13 @@ app/web/dev-jwts.txt
 # KB ingest binary (~95MB) — not used in the deployed app image
 agent/bin/
 **/title_chunker
+
+# Dev / typecheck / test caches (not needed in any runtime image)
+**/.mypy_cache
+**/.pytest_cache
+**/.ruff_cache
+**/.coverage
+**/.coverage.*
+**/htmlcov
+**/*.egg-info
+agent/build/

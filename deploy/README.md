@@ -88,7 +88,23 @@ Pick a stamp: `SEED_STAMP=20261021T120000Z docker compose --profile tools run --
 
 ## Image
 
-`deploy/Dockerfile.app` builds frontend + Nest + harness. Context is the repo root; root `.dockerignore` excludes `.venv`, `node_modules`, and `deploy/backups/**`.
+### Harness API only
+
+`deploy/Dockerfile.harness` — FastAPI/uvicorn harness (no Vite, no Nest).
+Defaults to `FROM azm-python-ci` and reuses that venv as a package cache.
+
+```bash
+cd support_agent
+make harness
+# standalone (no CI image):
+make harness PYTHON_CI_IMAGE=python:3.13-slim-bookworm
+```
+
+Optional: `DOCKER_REGISTRY`, `APT_MIRROR`, `PIP_INDEX_URL`, `PYTHON_CI_IMAGE`.
+
+### All-in-one app
+
+`deploy/Dockerfile` (compose still references `Dockerfile.app`) builds frontend + Nest + harness. Context is the repo root; root `.dockerignore` excludes `.venv`, `node_modules`, and `deploy/backups/**`.
 
 ## Mem0
 

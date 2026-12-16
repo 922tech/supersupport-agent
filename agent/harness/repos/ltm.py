@@ -55,7 +55,18 @@ class Mem0LongTermMemoryRepository(LongTermMemoryRepository):
     def _apply_network_env(self) -> None:
         """OpenRouter needs HTTP(S)_PROXY; OpenSearch must stay on NO_PROXY."""
         s = self._settings
-        no_proxy = "127.0.0.1,localhost"
+        existing = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+        parts = [p.strip() for p in existing.split(",") if p.strip()]
+        for host in (
+            "127.0.0.1",
+            "localhost",
+            (s.opensearch_host or "").strip(),
+            "opensearch",
+            "host.docker.internal",
+        ):
+            if host and host not in parts:
+                parts.append(host)
+        no_proxy = ",".join(parts)
         os.environ["NO_PROXY"] = no_proxy
         os.environ["no_proxy"] = no_proxy
         if s.http_proxy:

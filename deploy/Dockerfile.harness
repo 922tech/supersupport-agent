@@ -1,0 +1,80 @@
+# syntax=docker/dockerfile:1
+#
+# SuperSupport harness API only (FastAPI / uvicorn). No Vite, no Nest.
+#
+# Defaults to FROM azm-python-ci and pip3-installs into that venv (CI packages
+# act as cache). Venv stays at /ragflow/.venv (do not move — shebangs).
+#
+# Layering: pyproject → pip deps (cached) → COPY source (code changes skip pip).
+#
+#   make harness
+#   make harness PYTHON_CI_IMAGE=python:3.13-slim-bookworm
+#
+# Build args:
+#   PYTHON_CI_IMAGE  base (default azm-python-ci)
+#   PIP_INDEX_URL    optional PyPI mirror
+#   APT_MIRROR       Debian apt host
+
+ARG PYTHON_CI_IMAGE=azm-python-ci
+
+FROM ${PYTHON_CI_IMAGE}
+ARG APT_MIRROR=mirrors.aliyun.com
+ARG PIP_INDEX_URL=
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    MEM0_TELEMETRY=false \
+    SESSION_DATA_DIR=/data/sessions \
+    HARNESS_PORT=8001 \
+    VIRTUAL_ENV=/ragflow/.venv \
+    PATH="/ragflow/.venv/bin:/usr/local/bin:${PATH}" \
+    PYTHONPATH=/app/agent
+
+WORKDIR /app/agent
+
+RUN set -eux; \
+    if [ -n "${APT_MIRROR}" ] && [ -d /etc/apt ]; then \
+      find /etc/apt -type f \( -name "*.list" -o -name "*.sources" \) -print0 \
+        | xargs -0 -r sed -i \
+            -e "s|deb.debian.org|${APT_MIRROR}|g" \
+            -e "s|security.debian.org|${APT_MIRROR}|g"; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    rm -rf /var/lib/apt/lists/*
+
+# Deps-only inputs — code edits must not invalidate the pip layer below.
+COPY agent/pyproject.toml agent/README.md ./
+
+# Minimal packages so setuptools can build; real sources land after pip.
+RUN mkdir -p harness api livekit_agent \
+    && touch harness/__init__.py api/__init__.py livekit_agent/__init__.py
+
+# CI venv has pip3 (not pip). Keep it at /ragflow/.venv.
+RUN --mount=type=cache,id=azm_harness_pip,target=/root/.cache/pip,sharing=locked \
+    set -eux; \
+    if [ ! -x /ragflow/.venv/bin/python ]; then \
+      python3 -m venv /ragflow/.venv; \
+      /ragflow/.venv/bin/python -m ensurepip --upgrade; \
+    fi; \
+    if [ -n "${PIP_INDEX_URL}" ]; then \
+      /ragflow/.venv/bin/pip3 install --index-url "${PIP_INDEX_URL}" .; \
+    else \
+      /ragflow/.venv/bin/pip3 install .; \
+    fi
+
+# App source — invalidates only this layer + cheap reinstall below.
+COPY agent/ ./
+
+RUN --mount=type=cache,id=azm_harness_pip,target=/root/.cache/pip,sharing=locked \
+    set -eux; \
+    /ragflow/.venv/bin/pip3 install --no-deps --force-reinstall .; \
+    rm -rf /app/agent/bin; \
+    python -c "import harness, api; print('harness ok')"
+
+VOLUME ["/data/sessions"]
+EXPOSE 8001
+
+CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8001"]
