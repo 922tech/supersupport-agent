@@ -283,9 +283,10 @@ class ContextSummarizer:
                 middle_groups=kept,
             )
 
+        from harness.i18n import t_turn
         from harness.runtime import emit_status
 
-        emit_status("Compressing earlier conversation…")
+        emit_status(t_turn("status_compressing"))
         note, advanced = summarize_fn(
             dropped,
             templates=templates,

@@ -29,6 +29,7 @@ from harness.usage import (
     parse_usage_from_message,
     record_and_emit_usage,
 )
+from harness.i18n import t_turn
 from harness.runtime import (
     tts_enabled,
     emit_status,
@@ -285,7 +286,7 @@ class SupportAgentGraph:
             return upd
 
         if round_i >= max_feedback_calls:
-            emit_status("Continuing with the current draft…")
+            emit_status(t_turn("status_continuing_draft"))
             upd = {
                 "bridge_continue": False,
                 "bridge_round": round_i,
@@ -461,9 +462,9 @@ class SupportAgentGraph:
                     ]
                 else:
                     lc_messages = [*lc_messages, SystemMessage(content=note)]
-                emit_status("Revising the draft…")
+                emit_status(t_turn("status_revising_draft"))
             else:
-                emit_status("Thinking about your question…")
+                emit_status(t_turn("status_thinking"))
         else:
             ctx_update = {}
             # Same F0–F6 + roof from modules already on state, then in-turn trail
@@ -483,7 +484,7 @@ class SupportAgentGraph:
                 if draft:
                     note += f"\nPrevious draft:\n{draft}\n"
                 lc_messages = [*lc_messages, SystemMessage(content=note)]
-                emit_status("Revising the draft…")
+                emit_status(t_turn("status_revising_draft"))
                 ctx_update = {
                     **ctx_update,
                     "judge_feedback": "",
@@ -744,20 +745,20 @@ class SupportAgentGraph:
             if n:
                 names.append(str(n))
         hints = {
-            "retrieve_kb": "Checking the product knowledge base…",
-            "list_pages": "Looking up available help pages…",
-            "search_session": "Searching earlier turns in this chat…",
-            "list_mcp_tools": "Checking available MCP tools…",
-            "call_mcp_tool": "Calling an MCP tool…",
-            "memory_edit": "Saving that to memory…",
-            "memory_read": "Reading session memory…",
+            "retrieve_kb": "status_retrieve_kb",
+            "list_pages": "status_list_pages",
+            "search_session": "status_search_session",
+            "list_mcp_tools": "status_list_mcp_tools",
+            "call_mcp_tool": "status_call_mcp_tool",
+            "memory_edit": "status_memory_edit",
+            "memory_read": "status_memory_read",
         }
         for n in names:
             if n in hints:
-                return hints[n]
+                return t_turn(hints[n])
         if names:
-            return f"Using {names[0].replace('_', ' ')}…"
-        return "Working on it…"
+            return t_turn("status_using_tool", name=names[0].replace("_", " "))
+        return t_turn("status_working")
 
 
 

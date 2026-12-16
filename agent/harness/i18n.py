@@ -22,6 +22,59 @@ _MESSAGES: dict[str, dict[str, str]] = {
         "fa": "الان نمی‌توانم این درخواست را ادامه دهم.",
         "ar": "لا أستطيع متابعة هذا الطلب الآن.",
     },
+    # emit_status wait lines (en + fa)
+    "status_continuing_draft": {
+        "en": "Continuing with the current draft…",
+        "fa": "در حال ادامه با پیش‌نویس فعلی…",
+    },
+    "status_revising_draft": {
+        "en": "Revising the draft…",
+        "fa": "در حال بازنگری پیش‌نویس…",
+    },
+    "status_thinking": {
+        "en": "Thinking about your question…",
+        "fa": "در حال فکر کردن به سؤال شما…",
+    },
+    "status_compressing": {
+        "en": "Compressing earlier conversation…",
+        "fa": "در حال فشرده‌سازی گفتگوی قبلی…",
+    },
+    "status_retrieve_kb": {
+        "en": "Checking the product knowledge base…",
+        "fa": "در حال بررسی پایگاه دانش محصول…",
+    },
+    "status_list_pages": {
+        "en": "Looking up available help pages…",
+        "fa": "در حال یافتن صفحات راهنما…",
+    },
+    "status_search_session": {
+        "en": "Searching earlier turns in this chat…",
+        "fa": "در حال جستجو در پیام‌های قبلی این گفتگو…",
+    },
+    "status_list_mcp_tools": {
+        "en": "Checking available MCP tools…",
+        "fa": "در حال بررسی ابزارهای MCP موجود…",
+    },
+    "status_call_mcp_tool": {
+        "en": "Calling a tool…",
+        "fa": "در حال فراخوانی ابزار…",
+    },
+    "status_memory_edit": {
+        "en": "Saving that to memory…",
+        "fa": "در حال ذخیره در حافظه…",
+    },
+    "status_memory_read": {
+        "en": "Reading session memory…",
+        "fa": "در حال خواندن حافظه نشست…",
+    },
+    "status_using_tool": {
+        "en": "Using {name}…",
+        "fa": "در حال استفاده از {name}…",
+    },
+    "status_working": {
+        "en": "Working on it…",
+        "fa": "در حال انجام کار…",
+    },
 }
 
 
@@ -45,6 +98,20 @@ def t(message_id: str, locale: str | None = None, **kwargs: object) -> str:
         except Exception:  # noqa: BLE001
             return text
     return text
+
+
+def t_turn(message_id: str, **kwargs: object) -> str:
+    """Resolve a harness message using the active turn locale (fallback en)."""
+    locale: str | None = None
+    try:
+        from harness.turn_scope import get_turn_scope
+
+        scope = get_turn_scope()
+        if scope is not None:
+            locale = scope.locale
+    except Exception:  # noqa: BLE001
+        locale = None
+    return t(message_id, locale, **kwargs)
 
 
 def available_locales(message_id: str | None = None) -> list[str]:
